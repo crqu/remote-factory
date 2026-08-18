@@ -4,6 +4,9 @@ The converter parses the graph structure — nodes, edges, gates, fork/join
 topology — and generates standardized prose instructions. Two execution
 formats from one source: flexible prose (SKILL.md) for interactive use,
 rigid graph (WorkflowExecutor) for headless automation.
+
+The templatize path emits {{slot_name::default_value}} markers and
+<!-- --> annotation comments for the verified skill generation pipeline.
 """
 
 from __future__ import annotations
@@ -16,15 +19,20 @@ import structlog
 
 from factory.workflow.primitives import (
     AgentNode,
+    DEFAULT_AGENT_POOL,
     Edge,
     FnNode,
     ForkNode,
     GateNode,
     JoinNode,
+    LLMNode,
+    SelectionNode,
     Study,
+    SubgraphForkNode,
     VerdictType,
     Workflow,
 )
+from factory.workflow.templates import emit
 
 log = structlog.get_logger()
 
@@ -44,11 +52,14 @@ WORKFLOW_META: dict[str, dict[str, str | list[str]]] = {
     },
     "design": {
         "description": (
-            "Interactive design mode — identical to build but with a user approval "
-            "gate at strategy. Use when the user says 'design X', 'plan X', "
-            "'let's discuss what to build', or wants to review the strategy before building."
+            "Interactive design mode — build with a user approval gate at strategy, "
+            "plus conditional study for existing projects. Use when the user says "
+            "'design X', 'plan X', 'let's discuss what to build', or wants to review "
+            "the strategy before building. Works for both new and existing projects. "
+            "Supports --from-plan to load an existing plan and skip research. "
+            "With --just-plan, runs plan-only (research + strategy + GitHub publish, NO implementation)."
         ),
-        "argument_hint": "<project_path> [idea or spec]",
+        "argument_hint": "<project_path> [idea or spec] [--from-plan <path_or_url>] [--just-plan]",
     },
     "improve": {
         "description": (
@@ -58,6 +69,29 @@ WORKFLOW_META: dict[str, dict[str, str | list[str]]] = {
             "state is has_factory."
         ),
         "argument_hint": "<project_path> [--focus <target>]",
+    },
+    "parallel-improve": {
+        "description": (
+            "Parallel improve mode — runs N hypotheses concurrently in isolated "
+            "worktrees, then selects the best result. Use when the user says "
+            "'parallel improve', 'try multiple hypotheses', or wants tournament-style "
+            "experimentation."
+        ),
+        "argument_hint": "<project_path>",
+    },
+    "deep-qa": {
+        "description": (
+            "Deep-QA mode — run the 3-specialist verification pipeline against a PR. "
+            "Spawns health_checker, code_reviewer, and adversarial_tester agents "
+            "with sequential gates, precheck, and posts verdict as GitHub PR review."
+        ),
+        "argument_hint": "<project_path> --pr <number>",
+        "preamble": (
+            "**Output constraint:** Your ONLY GitHub output artifact is the "
+            "`factory review` command in the final step. Do NOT run `gh pr comment`, "
+            "`gh issue comment`, or post any other comments on the PR. "
+            "All analysis stays in .factory/reviews/ files."
+        ),
     },
     "research": {
         "description": (
@@ -103,13 +137,153 @@ WORKFLOW_META: dict[str, dict[str, str | list[str]]] = {
     },
     "create": {
         "description": (
-            "Create mode — meta-mode for creating new factory modes from user descriptions. "
-            "Takes a description (text, spec file, or flow) and produces a fully working "
-            "workflow definition, SKILL.md, CLI wiring, and tests. Use when the user says "
-            "'create a mode for X', 'add a new workflow', or wants to extend the factory "
-            "with a custom pipeline."
+            "Create mode — meta-mode for creating new factory modes or updating existing ones. "
+            "For new modes: takes a description and produces a fully working workflow definition, "
+            'SKILL.md, CLI wiring, and tests. For updates: use --focus "mode_name: change description" '
+            'to modify an existing registered mode (e.g. --focus "improve: add plateau detection"). '
+            "Use when the user says 'create a mode for X', 'update the improve mode', "
+            "'add a new workflow', or wants to extend/modify factory pipelines."
         ),
-        "argument_hint": '"mode description" or /path/to/spec.md',
+        "argument_hint": '"mode description" or "existing_mode: change description"',
+    },
+    "plan": {
+        "description": (
+            "Plan-only workflow — truncated design workflow (triggered via --mode design --just-plan). "
+            "Prior plan check + research + strategy + single approval gate, "
+            "with NO implementation. Checks for prior plans on GitHub issues (plan label) and "
+            "local archive before researching. Produces a phased plan at .factory/strategy/current.md. "
+            "Single approval gate: 'Keep this plan?' — approval auto-publishes to GitHub and seeds backlog. "
+            "RELOOP re-runs Strategist with feedback. HALT exits without publishing. "
+            "Terminal — does not chain to build or improve."
+        ),
+        "argument_hint": "<project_path> --mode design --just-plan [--focus <topic>]",
+    },
+    "founder": {
+        "description": (
+            "Founder mode — rapid prototyping pipeline for fast hypothesis iteration. "
+            "Use when you want to test ideas quickly without full QA overhead. "
+            "Picks one hypothesis, builds a prototype, runs tests once, records the result. "
+            "No research, no code review, no adversarial QA, no eval scoring. "
+            "Terminal — does not chain to other modes. Run --mode improve to harden."
+        ),
+        "argument_hint": "<project_path>",
+    },
+    "swebench": {
+        "description": (
+            "SWE-bench benchmark mode — minimal 4-node pipeline for solving "
+            "GitHub issues in containerized evaluation. Reads the task instruction, "
+            "fixes the bug, runs tests, and merges to main. No eval infrastructure, "
+            "no deep-QA, no research phases. Use when invoked with --mode swebench "
+            "inside a Harbor benchmark container."
+        ),
+        "argument_hint": "<project_path> --prompt /tmp/task-instruction.md",
+    },
+    "skill-refine": {
+        "description": (
+            "Verified skill generation pipeline — templatize, review, guard, split. "
+            "Converts Pydantic workflow graphs into verified SKILL.md files with "
+            "annotations. Use to regenerate skills after workflow definition changes."
+        ),
+        "argument_hint": "<project_path>",
+    },
+    "frontend-design": {
+        "description": (
+            "Feature-to-UI pipeline that enforces a design system on every new "
+            "feature. If a design system already exists on disk (from a prior "
+            "discover run), skips the research phase and goes straight to spec "
+            "writing with a lightweight staleness check. If no design system "
+            "exists, runs the full 5-researcher pipeline first. Produces a UI "
+            "spec constrained by the baseline, gets user approval, builds with "
+            "discovered design rules enforced, then runs design-specific QA with "
+            "a two-tier gate (hard failures auto-revert, soft warnings surface "
+            "for review). Works on any frontend project with a defined "
+            "token/component system. Use when the user says 'frontend-design', "
+            "'design UI for X', or wants design-consistent frontend implementation."
+        ),
+        "argument_hint": "<project_path> --focus <feature description>",
+    },
+    "frontend-design-discover": {
+        "description": (
+            "Design system extraction — discovers the project's design system "
+            "and produces human-readable, editable artifacts. Runs 5 parallel "
+            "researchers (tokens, components, patterns, UX, infrastructure) then "
+            "synthesizes into design-baseline.json and rules.md. Run this once "
+            "to establish the design system, review and edit the output, then "
+            "use frontend-design (build) mode for each new feature without "
+            "re-running researchers. Supports external design system URLs via "
+            "--focus for cross-referencing (e.g., 'https://ux.redhat.com/'). "
+            "Use when the user says 'discover design system', 'extract design "
+            "system', or wants to establish design rules before building features."
+        ),
+        "argument_hint": "<project_path>",
+    },
+    "frontend-design-scan": {
+        "description": (
+            "Continuous design health monitoring — scans the entire codebase for "
+            "design system drift without building anything. Researches tokens, "
+            "components, patterns, and UX quality, then runs all design check "
+            "scripts against every source file. Produces a structured health "
+            "report with per-dimension scores and trend data. Designed for use "
+            "with --loop for hourly continuous scanning. Use when the user says "
+            "'scan for design drift', 'check design health', or wants passive "
+            "design consistency monitoring."
+        ),
+        "argument_hint": "<project_path>",
+    },
+    "evolve": {
+        "description": (
+            "Evolve mode — iterative code evolution via external MCP evaluation. "
+            "Optimizes a single scalar metric by mutating code within EVOLVE-BLOCK "
+            "boundaries and evaluating via an MCP server. Use when the project has "
+            "an MCP evaluator configured and the user says 'evolve', 'optimize', "
+            "or wants evolutionary code search on a benchmark."
+        ),
+        "argument_hint": "<project_path> --mode evolve",
+        "preamble": (
+            "**MCP Evaluation Mode:** This workflow evaluates code via an external MCP server, "
+            "NOT via local tests/lint/types. The CEO must have access to the MCP tools "
+            "`get_benchmark_info()` and `evaluate_solution()`. All code modifications "
+            "MUST stay within EVOLVE-BLOCK-START/END markers."
+        ),
+    },
+    "deep-research": {
+        "description": (
+            "Deep research mode — decompose-then-research with built-in "
+            "faithfulness checking and coverage evaluation. A decomposer generates "
+            "3-5 research directions; the researcher executes them with multiple "
+            "rounds of WebSearch/WebFetch, following an inside-out protocol: "
+            "internal project state first, then external search shaped by internal "
+            "findings. Includes structural faithfulness checks (relevance, grounding, "
+            "drift detection) every iteration. "
+            "Runs study → decomposer → deep_researcher → CEO coverage gate. "
+            "The coverage gate checks per-direction coverage. "
+            "Outputs research-combined.md only. "
+            "Use when the user says 'deep research X', 'research X thoroughly', or wants "
+            "comprehensive, faithful research with iterative deepening. "
+            "Terminal mode — does not chain to build or improve."
+        ),
+        "argument_hint": "<project_path> [--focus <research topic>]",
+    },
+    "study": {
+        "description": (
+            "Codebase structure and dependency graph analysis. "
+            "Updates the code knowledge graph, runs factory study for observations, "
+            "then explores the graph for structural insights via an agent. "
+            "Terminal mode — does not chain to other modes. "
+            "Use when the user says 'study', 'analyze codebase', or wants a structural "
+            "understanding of the project before planning work."
+        ),
+        "argument_hint": "<project_path>",
+    },
+    "outer-loop": {
+        "description": (
+            "Outer loop evolutionary search — evolve workflow DAGs against benchmarks. "
+            "Runs seed → evaluate → reflect → evolve → convergence gate with RELOOP. "
+            "Terminal mode — does not chain to other modes. "
+            "Use when the user says 'outer-loop', 'evolve workflows', or wants "
+            "evolutionary search for optimal workflow topologies."
+        ),
+        "argument_hint": "<project_path>",
     },
 }
 
@@ -134,6 +308,20 @@ def _topological_sort(workflow: Workflow) -> list[str]:
             continue
         adj[edge.source].append(edge.target)
         in_degree[edge.target] = in_degree.get(edge.target, 0) + 1
+
+    # Add implicit edges for fork/join semantics so fork targets sort
+    # after the fork node and join sources sort before the join node.
+    for nid, node in workflow.nodes.items():
+        if type(node).__name__ == "ForkNode":
+            for t in node.targets:  # type: ignore[union-attr]
+                if t in workflow.nodes:
+                    adj[nid].append(t)
+                    in_degree[t] = in_degree.get(t, 0) + 1
+        if type(node).__name__ == "JoinNode":
+            for s in node.sources:  # type: ignore[union-attr]
+                if s in workflow.nodes:
+                    adj[s].append(nid)
+                    in_degree[nid] = in_degree.get(nid, 0) + 1
 
     queue: deque[str] = deque()
     for nid in workflow.nodes:
@@ -165,16 +353,43 @@ def _topological_sort(workflow: Workflow) -> list[str]:
     return ordered
 
 
+# ── edge helpers ──────────────────────────────────────────────────
+
+
+def _outgoing_edges(workflow: Workflow, node_id: str) -> list[Edge]:
+    """Return all edges originating from node_id."""
+    return [e for e in workflow.edges if e.source == node_id]
+
+
+def _format_edges(edges: list[Edge]) -> str:
+    """Format outgoing edges for annotation comments."""
+    if not edges:
+        return "none"
+    parts = []
+    for e in edges:
+        cond = e.condition.value if e.condition else "unconditional"
+        parts.append(f"{cond} → {e.target}")
+    return ", ".join(parts)
+
+
 # ── node → instruction converters ──────────────────────────────
 
 
-def _agent_to_instruction(node: AgentNode, *, is_parallel: bool = False) -> str:
-    """Convert an AgentNode to a CLI invocation instruction."""
+def _agent_to_instruction(
+    node: AgentNode,
+    workflow: Workflow,
+    *,
+    is_parallel: bool = False,
+) -> str:
+    """Convert an AgentNode to a CLI invocation instruction with template slots."""
     role = node.role.value
-    timeout = 600 if role != "archivist" else 300
+    pool_entry = DEFAULT_AGENT_POOL.get(role)
+    default_timeout = node.timeout or (pool_entry.timeout if pool_entry else 600)
     model_flag = " --model haiku" if role == "archivist" else ""
 
-    prompt = node.prompt_template or f"Execute {role} task for the project."
+    prompt = (node.prompt_template or f"Execute {role} task for the project.").replace(
+        "{project_path}", "$PROJECT_PATH",
+    )
 
     if node.reads:
         reads_str = ", ".join(sorted(node.reads))
@@ -189,32 +404,142 @@ def _agent_to_instruction(node: AgentNode, *, is_parallel: bool = False) -> str:
         tag = node.id.replace("researcher_", "")
         tag_flag = f" --review-tag {tag}"
 
+    timeout_slot = emit(f"timeout_{node.id}", str(default_timeout))
+    task_slot = emit(f"task_prompt_{node.id}", prompt)
+
     cmd = (
-        f'factory agent {role}{tag_flag} --task "{prompt}"'
-        f' --project "$PROJECT_PATH" --timeout {timeout}{model_flag}{bg_suffix}'
+        f'factory agent {role}{tag_flag} --task "{task_slot}"'
+        f' --project "$PROJECT_PATH" --timeout {timeout_slot}{model_flag}{bg_suffix}'
     )
 
-    lines = [f"```bash\n{cmd}\n```"]
+    out_edges = _outgoing_edges(workflow, node.id)
+    edges_str = _format_edges(out_edges)
+    reads_ann = ", ".join(sorted(node.reads)) if node.reads else "none"
+    writes_ann = ", ".join(sorted(node.writes)) if node.writes else "none"
+
+    annotations = [
+        f"<!-- node: AgentNode id={node.id} role={role} blocking={str(node.blocking).lower()} -->",
+        f"<!-- reads: {reads_ann} -->",
+        f"<!-- writes: {writes_ann} -->",
+        f"<!-- edges: {edges_str} -->",
+    ]
+
+    lines = [*annotations, "", f"```bash\n{cmd}\n```"]
 
     if not node.blocking:
         lines.append("*(fire-and-forget — CEO continues immediately)*")
+    elif not is_parallel and (node.writes or node.post_checks):
+        from factory.workflow.verification import compile_agent_verification
+
+        verify_script = compile_agent_verification(node)
+        if verify_script:
+            lines.append("")
+            lines.append(f"```bash\n{verify_script}\n```")
+            lines.append("*(harness verification — DO NOT SKIP)*")
 
     return "\n".join(lines)
 
 
-def _fn_to_instruction(node: FnNode) -> str:
-    """Convert an FnNode to a CLI command instruction."""
+def _llm_to_instruction(node: LLMNode, workflow: Workflow) -> str:
+    """Convert an LLMNode to a direct API call instruction with template slots."""
+    nid = node.id
+    out_edges = _outgoing_edges(workflow, node.id)
+    tools_str = ", ".join(t.name for t in node.tools) or "none"
+
+    system = emit(f"system_prompt_{nid}", node.system_prompt)
+    instance = emit(f"instance_prompt_{nid}", node.instance_prompt)
+
+    lines = [
+        f"<!-- node: LLMNode id={nid} model={node.model} provider={node.provider}"
+        f" tools=[{tools_str}] max_turns={node.max_turns} timeout={node.timeout} -->",
+        f"<!-- edges: {_format_edges(out_edges)} -->",
+        "",
+        f"**Model:** {node.model} | **Provider:** {node.provider}"
+        f" | **Tools:** {tools_str}"
+        f" | **Max turns:** {emit(f'max_turns_{nid}', str(node.max_turns))}"
+        f" | **Timeout:** {emit(f'timeout_{nid}', str(node.timeout))}s",
+        "",
+        "**System prompt:**",
+        system,
+        "",
+        "**Instance prompt:**",
+        instance,
+    ]
+
+    if node.reads:
+        lines.append("")
+        lines.append(f"**Reads:** {', '.join(sorted(node.reads))}")
+    if node.writes:
+        lines.append(f"**Writes:** {', '.join(sorted(node.writes))}")
+
+    return "\n".join(lines)
+
+
+def _fn_to_instruction(node: FnNode, workflow: Workflow) -> str:
+    """Convert an FnNode to a CLI command instruction with template slots."""
     cmd = node.command.replace("{project_path}", "$PROJECT_PATH")
-    return f"```bash\n{cmd}\n```"
+
+    out_edges = _outgoing_edges(workflow, node.id)
+    edges_str = _format_edges(out_edges)
+    reads_ann = ", ".join(sorted(node.reads)) if node.reads else "none"
+    writes_ann = ", ".join(sorted(node.writes)) if node.writes else "none"
+
+    annotations = [
+        f"<!-- node: FnNode id={node.id} -->",
+        f"<!-- command: {node.command} -->",
+        f"<!-- reads: {reads_ann} -->",
+        f"<!-- writes: {writes_ann} -->",
+        f"<!-- edges: {edges_str} -->",
+    ]
+
+    prose = f"{node.notes}\n\n" if node.notes else ""
+
+    if _has_template_placeholders(cmd):
+        finalize_slot = emit(f"finalize_command_{node.id}", cmd)
+        annotations.append(
+            "<!-- NOTE: command contains template values requiring CEO substitution -->"
+        )
+        lines = [*annotations, "", f"{prose}```bash\n{finalize_slot}\n```"]
+    else:
+        lines = [*annotations, "", f"{prose}```bash\n{cmd}\n```"]
+
+    return "\n".join(lines)
 
 
-def _study_to_instruction(node: Study) -> str:
+def _has_template_placeholders(text: str) -> bool:
+    """Check if a command has $VARIABLE placeholders that need CEO substitution."""
+    placeholders = {
+        "$EXP_ID",
+        "$VERDICT",
+        "$HYPOTHESIS",
+        "$REQUEST",
+        "$PR_NUMBER",
+        "$SCORE_BEFORE",
+        "$SCORE_AFTER",
+    }
+    return any(p in text for p in placeholders)
+
+
+def _study_to_instruction(node: Study, workflow: Workflow) -> str:
     """Convert a Study node to a factory study instruction."""
     cmd = node.command.replace("{project_path}", "$PROJECT_PATH")
     focus = ""
     if node.focus:
         focus = f' --focus "{node.focus}"'
+
+    out_edges = _outgoing_edges(workflow, node.id)
+    edges_str = _format_edges(out_edges)
+    writes_ann = ", ".join(sorted(node.writes)) if node.writes else "none"
+
+    annotations = [
+        f"<!-- node: Study id={node.id} -->",
+        f"<!-- command: {node.command} -->",
+        f"<!-- writes: {writes_ann} -->",
+        f"<!-- edges: {edges_str} -->",
+    ]
+
     return (
+        "\n".join(annotations) + "\n\n"
         f"Run local study to gather observations:\n\n"
         f"```bash\n{cmd}{focus}\n```\n\n"
         f"Writes observations to `.factory/strategy/observations.md`."
@@ -224,25 +549,112 @@ def _study_to_instruction(node: Study) -> str:
 def _gate_to_checkpoint(
     node: GateNode,
     reloop_edges: list[Edge],
+    workflow: Workflow,
 ) -> str:
-    """Convert a GateNode to a steering checkpoint."""
+    """Convert a GateNode to a steering checkpoint with template slots."""
     gate_name = node.id.replace("gate_", "").replace("_", " ").title()
+
+    out_edges = _outgoing_edges(workflow, node.id)
+    edges_str = _format_edges(out_edges)
+    reads_ann = ", ".join(sorted(node.reads)) if node.reads else "none"
+
+    halt_edges = [e for e in out_edges if e.condition == VerdictType.HALT]
+    proceed_edges = [e for e in out_edges if e.condition == VerdictType.PROCEED]
 
     lines: list[str] = []
 
     if node.evaluator_type == "user":
+        ann = [
+            f"<!-- gate: GateNode id={node.id} evaluator_type=user -->",
+            f"<!-- reads: {reads_ann} -->",
+            f"<!-- edges: {edges_str} -->",
+        ]
+        lines.extend(ann)
+        lines.append("")
         lines.append(f"### Steering Point — {gate_name} (User Approval)")
         lines.append("")
-        lines.append("Present findings to the user. Wait for approval or feedback.")
-        lines.append("- **Approve** → proceed to next step")
-        lines.append("- **Feedback** → re-run the previous step with corrections")
+        lines.append(
+            "**This is a USER approval gate, NOT a CEO review gate. Do NOT self-approve.**"
+        )
+        lines.append("")
+        lines.append(
+            "Present the strategy/findings to the user by summarizing key points in your output."
+        )
+        lines.append(
+            'Then explicitly ask the user: "Do you approve this plan, or do you have feedback?"'
+        )
+        lines.append("")
+        lines.append("**You MUST wait for the user's response before proceeding.**")
+        lines.append(
+            '- The user says "approve", "yes", "looks good", or similar → proceed to next step'
+        )
+        lines.append(
+            "- The user provides feedback or corrections → re-run the previous step incorporating their feedback"
+        )
+        lines.append(
+            "- Do NOT write a verdict file and auto-proceed — this gate requires human input"
+        )
     elif node.evaluator_type == "fn":
+        evaluator_cmd = ""
+        if node.evaluator_command:
+            evaluator_cmd = node.evaluator_command
+        ann = [
+            f"<!-- gate: GateNode id={node.id} evaluator_type=fn -->",
+            f"<!-- evaluator_command: {evaluator_cmd} -->",
+            f"<!-- reads: {reads_ann} -->",
+            f"<!-- edges: {edges_str} -->",
+        ]
+        lines.extend(ann)
+        lines.append("")
         lines.append(f"### Gate — {gate_name} (Automated)")
+        lines.append("")
+        lines.append(
+            "**MANDATORY:** Wait for the preceding agent to finish, then run this "
+            "check BEFORE spawning the next agent. Do NOT run agents in parallel "
+            "across this gate."
+        )
         lines.append("")
         if node.evaluator_command:
             cmd = node.evaluator_command.replace("{project_path}", "$PROJECT_PATH")
             lines.append(f"```bash\n{cmd}\n```")
+
+        if proceed_edges:
+            proceed_target = proceed_edges[0].target
+            lines.append(
+                f"\n- **PROCEED** (exit 0 / no FAIL in output) → continue to `{proceed_target}`"
+            )
+            if halt_edges:
+                halt_target = halt_edges[0].target
+                lines.append(
+                    f"- **HALT** (exit non-zero / FAIL in output) → "
+                    f"continue to `{halt_target}` instead."
+                )
+            elif reloop_edges:
+                reloop_target = reloop_edges[0].target
+                lines.append(
+                    f"- **RELOOP** (exit non-zero / FAIL in output) → "
+                    f"return to `{reloop_target}` for the next iteration."
+                )
+            else:
+                lines.append(
+                    f"- **HALT** (exit non-zero / FAIL in output) → do NOT spawn `{proceed_target}`. "
+                    "Skip to the next CEO review gate or finalize as error."
+                )
+        elif halt_edges:
+            halt_target = halt_edges[0].target
+            lines.append(
+                f"\n- **HALT** (exit non-zero / FAIL in output) → "
+                f"route to `{halt_target}` for error handling."
+            )
     else:
+        gate_prompt_slot = emit(f"gate_prompt_{node.id}", node.gate_prompt)
+        ann = [
+            f"<!-- gate: GateNode id={node.id} evaluator_type=agent evaluator_role={node.evaluator_role.value if node.evaluator_role else 'CEO'} -->",
+            f"<!-- reads: {reads_ann} -->",
+            f"<!-- edges: {edges_str} -->",
+        ]
+        lines.extend(ann)
+        lines.append("")
         lines.append(f"### CEO Review — {gate_name}")
         lines.append("")
         lines.append("Apply the CEO Review Gate protocol:")
@@ -250,8 +662,7 @@ def _gate_to_checkpoint(
         if node.reads:
             reads = ", ".join(f"`{r}`" for r in sorted(node.reads))
             lines.append(f"2. Read artifacts: {reads}")
-        if node.gate_prompt:
-            lines.append(f"3. Assess: {node.gate_prompt}")
+        lines.append(f"3. Assess: {gate_prompt_slot}")
         lines.append(
             f"4. Write verdict to `.factory/reviews/ceo-verdict-{gate_name.lower().replace(' ', '-')}.md`"
         )
@@ -260,39 +671,144 @@ def _gate_to_checkpoint(
         lines.append("7. **ABORT** → log failure and skip to archival")
 
     for edge in reloop_edges:
-        max_iter = 3
-        for e2 in reloop_edges:
-            if e2.source == node.id and e2.condition == VerdictType.RELOOP:
-                pass
-        lines.append(f"\n*On RELOOP: return to `{edge.target}` (max {max_iter} iterations)*")
+        max_iter = _resolve_max_iterations(edge, workflow)
+        max_iter_slot = emit(f"max_iterations_{node.id}", str(max_iter))
+        lines.append(f"\n*On RELOOP: return to `{edge.target}` (max {max_iter_slot} iterations)*")
 
     return "\n".join(lines)
+
+
+def _resolve_max_iterations(edge: Edge, workflow: Workflow) -> int:
+    """Resolve max_iterations from the RELOOP edge target's AgentNode."""
+    target_node = workflow.nodes.get(edge.target)
+    if isinstance(target_node, AgentNode) and target_node.max_iterations != 1:
+        return target_node.max_iterations
+    return 3
 
 
 def _fork_to_instruction(node: ForkNode, workflow: Workflow) -> str:
     """Convert a ForkNode to parallel agent spawning instructions."""
-    lines = [f"Spawn {len(node.targets)} agents in parallel:\n"]
+    out_edges = _outgoing_edges(workflow, node.id)
+    edges_str = _format_edges(out_edges)
+
+    annotations = [
+        f"<!-- node: ForkNode id={node.id} targets={','.join(node.targets)} -->",
+        f"<!-- edges: {edges_str} -->",
+    ]
+
+    lines = [*annotations, "", f"Spawn {len(node.targets)} agents in parallel:\n"]
 
     for target_id in node.targets:
         target_node = workflow.nodes.get(target_id)
         if isinstance(target_node, AgentNode):
-            lines.append(_agent_to_instruction(target_node, is_parallel=True))
+            lines.append(_agent_to_instruction(target_node, workflow, is_parallel=True))
+            lines.append("")
+        elif isinstance(target_node, FnNode):
+            lines.append(_fn_to_instruction(target_node, workflow))
             lines.append("")
 
     lines.append("```bash\nwait\n```")
+
+    agent_nodes: list[AgentNode] = [
+        workflow.nodes[tid]  # type: ignore[misc]
+        for tid in node.targets
+        if isinstance(workflow.nodes.get(tid), AgentNode)
+    ]
+    if agent_nodes:
+        # Calculate the maximum timeout among all parallel agents
+        max_timeout = max((node.timeout or 600 for node in agent_nodes), default=600)
+
+        # Add timeout guidance if max_timeout exceeds Bash tool's default (120s)
+        if max_timeout > 120:
+            lines.append("")
+            lines.append(
+                f"\n**Important:** Run ALL commands above in a **single** Bash tool call "
+                f"with timeout set to at least {max_timeout} seconds.\n"
+            )
+
+        from factory.workflow.verification import compile_fork_verification
+
+        verify_script = compile_fork_verification(agent_nodes)
+        if verify_script:
+            lines.append("")
+            lines.append(f"```bash\n{verify_script}\n```")
+            lines.append("*(post-barrier harness verification — DO NOT SKIP)*")
+
     return "\n".join(lines)
 
 
-def _join_to_instruction(node: JoinNode) -> str:
+def _join_to_instruction(node: JoinNode, workflow: Workflow) -> str:
     """Convert a JoinNode to a wait-for-all instruction."""
+    out_edges = _outgoing_edges(workflow, node.id)
+    edges_str = _format_edges(out_edges)
+    reads_ann = ", ".join(sorted(node.reads)) if node.reads else "none"
+    writes_ann = ", ".join(sorted(node.writes)) if node.writes else "none"
+
+    annotations = [
+        f"<!-- node: JoinNode id={node.id} sources={','.join(node.sources)} -->",
+        f"<!-- reads: {reads_ann} -->",
+        f"<!-- writes: {writes_ann} -->",
+        f"<!-- edges: {edges_str} -->",
+    ]
+
     sources = ", ".join(f"`{s}`" for s in node.sources)
-    lines = [f"Wait for all parallel agents to complete: {sources}"]
+    lines = [*annotations, "", f"Wait for all parallel agents to complete: {sources}"]
     if node.reads:
         reads = ", ".join(f"`{r}`" for r in sorted(node.reads))
         lines.append(f"\nRead combined outputs: {reads}")
     if node.writes:
         writes = ", ".join(f"`{w}`" for w in sorted(node.writes))
         lines.append(f"\nWrite combined result to: {writes}")
+    return "\n".join(lines)
+
+
+def _subgraph_fork_to_instruction(node: SubgraphForkNode, workflow: Workflow) -> str:
+    """Convert a SubgraphForkNode to parallel worktree experiment instructions."""
+    out_edges = _outgoing_edges(workflow, node.id)
+    edges_str = _format_edges(out_edges)
+
+    annotations = [
+        f"<!-- node: SubgraphForkNode id={node.id} entry={node.subgraph_entry} exit={node.subgraph_exit} -->",
+        f"<!-- edges: {edges_str} -->",
+    ]
+
+    lines = [
+        *annotations,
+        "",
+        f"Fork up to {node.parallelism} parallel experiment branches, each in an isolated worktree:",
+        "",
+        "For each hypothesis from the strategy:",
+        "1. Create an experiment worktree branching from the current commit",
+        f"2. Run the experiment subgraph (`{node.subgraph_entry}` → `{node.subgraph_exit}`)",
+        "3. Each branch runs independently: begin → builder → QA → eval",
+        "",
+        "All branches run concurrently. Results are collected at the barrier.",
+    ]
+    return "\n".join(lines)
+
+
+def _selection_to_instruction(node: SelectionNode, workflow: Workflow) -> str:
+    """Convert a SelectionNode to selection protocol instructions."""
+    out_edges = _outgoing_edges(workflow, node.id)
+    edges_str = _format_edges(out_edges)
+
+    annotations = [
+        f"<!-- node: SelectionNode id={node.id} strategy={node.strategy} -->",
+        f"<!-- edges: {edges_str} -->",
+    ]
+
+    lines = [
+        *annotations,
+        "",
+        f"**Selection strategy: `{node.strategy}`**",
+        "",
+        "Compare all completed experiment branches:",
+        "1. Read eval results from each branch's worktree",
+        "2. Select the branch with the highest composite score",
+        "3. Merge the winner's branch into the baseline",
+        "4. Mark losing experiments as `superseded`",
+        "5. Clean up all experiment worktrees",
+    ]
     return "\n".join(lines)
 
 
@@ -326,6 +842,9 @@ def workflow_to_skill_md(workflow: Workflow) -> str:
     Parses the workflow graph structure (nodes, edges, gates, fork/join)
     and generates standardized prose instructions that the CEO follows
     flexibly. Gates become steering points for user interaction.
+
+    Emits {{slot_name::default_value}} template markers and <!-- -->
+    annotation comments for the verified skill generation pipeline.
     """
     name = workflow.name
     meta = WORKFLOW_META.get(name, {})
@@ -334,8 +853,12 @@ def workflow_to_skill_md(workflow: Workflow) -> str:
 
     frontmatter = _build_frontmatter(name, description, argument_hint)
 
-    title = name.replace("_", " ").title()
+    title = name.replace("_", " ").replace("-", " ").title()
     header = f"# {title} Workflow\n\nThe user wants: **$ARGUMENTS**"
+
+    preamble = meta.get("preamble")
+    if preamble:
+        header += f"\n\n{preamble}"
 
     reloop_map: dict[str, list[Edge]] = defaultdict(list)
     for edge in workflow.edges:
@@ -344,21 +867,39 @@ def workflow_to_skill_md(workflow: Workflow) -> str:
 
     sorted_nodes = _topological_sort(workflow)
     fork_targets: set[str] = set()
+    subgraph_nodes: set[str] = set()
     for nid in sorted_nodes:
         node = workflow.nodes[nid]
         if isinstance(node, ForkNode):
             fork_targets.update(node.targets)
+        elif isinstance(node, SubgraphForkNode):
+            from factory.workflow.executor import _collect_subgraph_nodes
+
+            subgraph_nodes |= _collect_subgraph_nodes(
+                workflow, node.subgraph_entry, node.subgraph_exit
+            )
 
     sections: list[str] = []
     phase_num = 1
 
     for nid in sorted_nodes:
-        if nid in fork_targets:
+        if nid in fork_targets or nid in subgraph_nodes:
             continue
 
         node = workflow.nodes[nid]
 
-        if isinstance(node, ForkNode):
+        if isinstance(node, SubgraphForkNode):
+            node_title = nid.replace("fork_", "").replace("_", " ").title()
+            sections.append(f"## Phase {phase_num}: {node_title} (Parallel Experiments)\n")
+            sections.append(_subgraph_fork_to_instruction(node, workflow))
+            phase_num += 1
+
+        elif isinstance(node, SelectionNode):
+            sections.append(f"## Phase {phase_num}: Select Best Experiment\n")
+            sections.append(_selection_to_instruction(node, workflow))
+            phase_num += 1
+
+        elif isinstance(node, ForkNode):
             node_title = nid.replace("fork_", "").replace("_", " ").title()
             sections.append(f"## Phase {phase_num}: {node_title} (Parallel)\n")
             sections.append(_fork_to_instruction(node, workflow))
@@ -367,17 +908,15 @@ def workflow_to_skill_md(workflow: Workflow) -> str:
         elif isinstance(node, JoinNode):
             node_title = nid.replace("join_", "").replace("_", " ").title()
             sections.append(f"## Barrier: {node_title}\n")
-            sections.append(_join_to_instruction(node))
+            sections.append(_join_to_instruction(node, workflow))
 
         elif isinstance(node, GateNode):
-            sections.append(
-                _gate_to_checkpoint(node, reloop_map.get(nid, []))
-            )
+            sections.append(_gate_to_checkpoint(node, reloop_map.get(nid, []), workflow))
 
         elif isinstance(node, Study):
             node_title = "Observe"
             sections.append(f"## Phase {phase_num}: {node_title}\n")
-            sections.append(_study_to_instruction(node))
+            sections.append(_study_to_instruction(node, workflow))
             phase_num += 1
 
         elif isinstance(node, AgentNode):
@@ -388,25 +927,31 @@ def workflow_to_skill_md(workflow: Workflow) -> str:
             else:
                 section_title = f"{role_title} — {node_title}"
             sections.append(f"## Phase {phase_num}: {section_title}\n")
-            sections.append(_agent_to_instruction(node))
+            sections.append(_agent_to_instruction(node, workflow))
+            phase_num += 1
+
+        elif isinstance(node, LLMNode):
+            node_title = nid.replace("_", " ").title()
+            sections.append(f"## Phase {phase_num}: {node_title} (LLM API)\n")
+            sections.append(_llm_to_instruction(node, workflow))
             phase_num += 1
 
         elif isinstance(node, FnNode):
             node_title = nid.replace("_", " ").title()
             sections.append(f"## Step: {node_title}\n")
-            sections.append(_fn_to_instruction(node))
+            sections.append(_fn_to_instruction(node, workflow))
 
     body = "\n\n".join(sections)
 
     result = f"{frontmatter}\n\n{header}\n\n{body}\n"
 
     line_count = result.count("\n") + 1
-    if line_count > 500:
+    if line_count > 600:
         log.warning(
             "skill_export.oversized",
             workflow=name,
             lines=line_count,
-            limit=500,
+            limit=600,
         )
 
     return result
@@ -421,25 +966,35 @@ def export_all_skills(
 ) -> list[Path]:
     """Export all registered workflows as SKILL.md files.
 
-    Writes each to output_dir/workflow-<name>/SKILL.md.
-    Returns paths to generated files.
+    Generates templatized content, then resolves it to clean prose for
+    SKILL.md and writes structured annotations to SKILL.annotations.yaml.
+    Returns paths to generated SKILL.md files.
     """
+    from factory.workflow.splitter import annotations_to_yaml, split_skill
+
     if workflows is None:
         from factory.workflow.definitions import register_all
+
         workflows = register_all()
 
     generated: list[Path] = []
 
     for name, wf in workflows.items():
-        skill_md = workflow_to_skill_md(wf)
+        templatized = workflow_to_skill_md(wf)
+        clean_md, annotations = split_skill(templatized)
 
         skill_dir = output_dir / f"workflow-{name}"
         skill_dir.mkdir(parents=True, exist_ok=True)
+
         skill_path = skill_dir / "SKILL.md"
-        skill_path.write_text(skill_md)
+        skill_path.write_text(clean_md)
+
+        if annotations:
+            ann_path = skill_dir / "SKILL.annotations.yaml"
+            ann_path.write_text(annotations_to_yaml(annotations))
 
         generated.append(skill_path)
-        log.info("skill_export.wrote", path=str(skill_path), lines=skill_md.count("\n") + 1)
+        log.info("skill_export.wrote", path=str(skill_path), lines=clean_md.count("\n") + 1)
 
     return generated
 
@@ -479,7 +1034,7 @@ def validate_skill(content: str) -> list[str]:
             issues.append(f"Description exceeds 1024 chars ({len(desc_val)})")
 
     line_count = content.count("\n") + 1
-    if line_count > 500:
-        issues.append(f"Body exceeds 500 lines ({line_count})")
+    if line_count > 600:
+        issues.append(f"Body exceeds 600 lines ({line_count})")
 
     return issues

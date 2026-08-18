@@ -39,7 +39,7 @@ pytestmark = [
 
 class TestTmuxSessionNameCollision:
     def test_different_paths_same_basename(self, tmp_path: Path) -> None:
-        from factory.cli import _tmux_session_name
+        from factory.cli._tmux_commands import _tmux_session_name
 
         p1 = tmp_path / "a" / "myapp"
         p2 = tmp_path / "b" / "myapp"
@@ -109,7 +109,7 @@ class TestTmuxStopE2E:
             assert check.returncode == 0
 
             result = subprocess.run(
-                [sys.executable, "-m", "factory.cli", "tmux-stop", "--session", session],
+                [sys.executable, "-m", "factory.cli", "tmux-stop", "--session", session, "--force"],
                 capture_output=True, text=True,
                 cwd=str(tmp_path),
             )

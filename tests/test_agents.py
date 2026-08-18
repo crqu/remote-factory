@@ -11,7 +11,6 @@ from factory.agents.runner import (
     AgentRole,
     _PROMPTS_DIR,
     ConsecutiveAgentFailureError,
-    reset_failure_counter,
 )
 
 
@@ -27,8 +26,11 @@ class TestResolvePrompt:
 
     def test_all_default_prompts_exist(self):
         roles: list[AgentRole] = [
-            "researcher", "strategist", "qa",
-            "archivist", "ceo", "failure_analyst",
+            "researcher",
+            "strategist",
+            "archivist",
+            "ceo",
+            "failure_analyst",
         ]
         for role in roles:
             prompt = resolve_prompt(role)
@@ -69,8 +71,11 @@ class TestResolvePrompt:
 
     def test_each_prompt_has_header(self):
         roles: list[AgentRole] = [
-            "researcher", "strategist", "qa",
-            "archivist", "ceo", "failure_analyst",
+            "researcher",
+            "strategist",
+            "archivist",
+            "ceo",
+            "failure_analyst",
         ]
         for role in roles:
             prompt = resolve_prompt(role)
@@ -105,66 +110,6 @@ class TestResearcherPromptModes:
         assert "Output (Research)" in prompt
 
 
-class TestInvokeAgentsParallel:
-    @pytest.mark.asyncio
-    async def test_runs_multiple_agents(self, tmp_path, monkeypatch):
-        """invoke_agents_parallel runs multiple agents concurrently."""
-        from factory.agents.runner import invoke_agents_parallel
-
-        call_count = 0
-
-        async def mock_invoke(role, task, path, *, timeout=600.0, dangerously_skip_permissions=True, model=None, runner_name=None, _track_failures=True, tmux_persist=False, background=False, review_tag=None):
-            nonlocal call_count
-            call_count += 1
-            return (f"output-{role}", 0)
-
-        monkeypatch.setattr("factory.agents.runner.invoke_agent", mock_invoke)
-
-        tasks: list[tuple[AgentRole, str]] = [
-            ("builder", "task 1"),
-            ("qa", "task 2"),
-        ]
-        results = await invoke_agents_parallel(tasks, tmp_path)
-        assert len(results) == 2
-        assert call_count == 2
-
-    @pytest.mark.asyncio
-    async def test_returns_all_results(self, tmp_path, monkeypatch):
-        """invoke_agents_parallel returns results from all agents."""
-        from factory.agents.runner import invoke_agents_parallel
-
-        async def mock_invoke(role, task, path, *, timeout=600.0, dangerously_skip_permissions=True, model=None, runner_name=None, _track_failures=True, tmux_persist=False, background=False, review_tag=None):
-            return (f"output-{role}", 0)
-
-        monkeypatch.setattr("factory.agents.runner.invoke_agent", mock_invoke)
-
-        tasks: list[tuple[AgentRole, str]] = [
-            ("builder", "task 1"),
-            ("qa", "task 2"),
-            ("archivist", "task 3"),
-        ]
-        results = await invoke_agents_parallel(tasks, tmp_path)
-        assert len(results) == 3
-        assert all(rc == 0 for _, rc in results)
-
-    @pytest.mark.asyncio
-    async def test_passes_model_to_invoke_agent(self, tmp_path, monkeypatch):
-        """invoke_agents_parallel passes model kwarg through to invoke_agent."""
-        from factory.agents.runner import invoke_agents_parallel
-
-        captured_models: list[str | None] = []
-
-        async def mock_invoke(role, task, path, *, timeout=600.0, dangerously_skip_permissions=True, model=None, runner_name=None, _track_failures=True, tmux_persist=False, background=False, review_tag=None):
-            captured_models.append(model)
-            return (f"output-{role}", 0)
-
-        monkeypatch.setattr("factory.agents.runner.invoke_agent", mock_invoke)
-
-        tasks: list[tuple[AgentRole, str]] = [("builder", "task 1"), ("qa", "task 2")]
-        await invoke_agents_parallel(tasks, tmp_path, model="claude-opus-4-6")
-        assert all(m == "claude-opus-4-6" for m in captured_models)
-
-
 class TestInvokeAgentModel:
     @pytest.mark.asyncio
     async def test_model_flag_in_subprocess_cmd(self, tmp_path, monkeypatch):
@@ -186,7 +131,9 @@ class TestInvokeAgentModel:
         ) as mock_stream:
             mock_stream.return_value = (b"ok", b"")
 
-            monkeypatch.setattr("factory.runners._subprocess.asyncio.create_subprocess_exec", mock_exec)
+            monkeypatch.setattr(
+                "factory.runners._subprocess.asyncio.create_subprocess_exec", mock_exec
+            )
 
             await invoke_agent("researcher", "test task", tmp_path, model="claude-opus-4-6")
             assert "--model" in captured_cmd
@@ -213,7 +160,9 @@ class TestInvokeAgentModel:
         ) as mock_stream:
             mock_stream.return_value = (b"ok", b"")
 
-            monkeypatch.setattr("factory.runners._subprocess.asyncio.create_subprocess_exec", mock_exec)
+            monkeypatch.setattr(
+                "factory.runners._subprocess.asyncio.create_subprocess_exec", mock_exec
+            )
 
             await invoke_agent("researcher", "test task", tmp_path, model=None)
             assert "--model" not in captured_cmd
@@ -223,7 +172,7 @@ class TestResolveModel:
     def test_flag_takes_precedence_over_env(self, monkeypatch):
         """CLI flag overrides FACTORY_MODEL env var."""
         import argparse
-        from factory.cli import _resolve_model
+        from factory.cli._mode_handlers import _resolve_model
 
         monkeypatch.setenv("FACTORY_MODEL", "claude-sonnet-4-6")
         args = argparse.Namespace(model="claude-opus-4-6")
@@ -232,7 +181,7 @@ class TestResolveModel:
     def test_env_var_used_when_no_flag(self, monkeypatch):
         """FACTORY_MODEL env var is used when --model is not set."""
         import argparse
-        from factory.cli import _resolve_model
+        from factory.cli._mode_handlers import _resolve_model
 
         monkeypatch.setenv("FACTORY_MODEL", "claude-opus-4-6")
         args = argparse.Namespace(model=None)
@@ -241,7 +190,7 @@ class TestResolveModel:
     def test_returns_none_when_neither_set(self, monkeypatch):
         """Returns None when neither flag nor env var is set."""
         import argparse
-        from factory.cli import _resolve_model
+        from factory.cli._mode_handlers import _resolve_model
 
         monkeypatch.delenv("FACTORY_MODEL", raising=False)
         args = argparse.Namespace(model=None)
@@ -250,7 +199,7 @@ class TestResolveModel:
     def test_empty_string_flag_falls_through_to_env(self, monkeypatch):
         """Empty string flag falls through to env var."""
         import argparse
-        from factory.cli import _resolve_model
+        from factory.cli._mode_handlers import _resolve_model
 
         monkeypatch.setenv("FACTORY_MODEL", "claude-opus-4-6")
         args = argparse.Namespace(model="")
@@ -259,7 +208,7 @@ class TestResolveModel:
     def test_whitespace_only_flag_falls_through_to_env(self, monkeypatch):
         """Whitespace-only flag falls through to env var."""
         import argparse
-        from factory.cli import _resolve_model
+        from factory.cli._mode_handlers import _resolve_model
 
         monkeypatch.setenv("FACTORY_MODEL", "claude-opus-4-6")
         args = argparse.Namespace(model="   ")
@@ -268,7 +217,7 @@ class TestResolveModel:
     def test_missing_model_attr_returns_none(self, monkeypatch):
         """No model attribute on args returns None."""
         import argparse
-        from factory.cli import _resolve_model
+        from factory.cli._mode_handlers import _resolve_model
 
         monkeypatch.delenv("FACTORY_MODEL", raising=False)
         args = argparse.Namespace()
@@ -280,11 +229,15 @@ class TestConsecutiveFailureAbort:
 
     def setup_method(self):
         """Reset the failure counter before each test."""
-        reset_failure_counter()
+        import factory.agents.runner as runner_module
+
+        runner_module._consecutive_failures = 0
 
     def teardown_method(self):
         """Reset the failure counter after each test."""
-        reset_failure_counter()
+        import factory.agents.runner as runner_module
+
+        runner_module._consecutive_failures = 0
 
     @pytest.mark.asyncio
     async def test_success_resets_counter(self, tmp_path, monkeypatch):
@@ -297,8 +250,10 @@ class TestConsecutiveFailureAbort:
         # Mock the runner at the point where it's imported in runner.py
         class MockRunner:
             name = "claude"
+
             async def headless(self, *args, **kwargs):
                 from factory.models import AgentRunResult
+
                 return AgentRunResult(stdout="success", return_code=0)
 
         monkeypatch.setattr(runner_module, "get_runner", lambda *args, **kwargs: MockRunner())
@@ -321,8 +276,10 @@ class TestConsecutiveFailureAbort:
 
         class MockRunner:
             name = "claude"
+
             async def headless(self, *args, **kwargs):
                 from factory.models import AgentRunResult
+
                 return AgentRunResult(stdout="error output", return_code=1)
 
         monkeypatch.setattr(runner_module, "get_runner", lambda *args, **kwargs: MockRunner())
@@ -345,8 +302,10 @@ class TestConsecutiveFailureAbort:
 
         class MockRunner:
             name = "claude"
+
             async def headless(self, *args, **kwargs):
                 from factory.models import AgentRunResult
+
                 return AgentRunResult(stdout="error", return_code=1)
 
         monkeypatch.setattr(runner_module, "get_runner", lambda *args, **kwargs: MockRunner())
@@ -374,8 +333,10 @@ class TestConsecutiveFailureAbort:
 
         class MockRunner:
             name = "claude"
+
             async def headless(self, *args, **kwargs):
                 from factory.models import AgentRunResult
+
                 return AgentRunResult(stdout="error", return_code=1)
 
         monkeypatch.setattr(runner_module, "get_runner", lambda *args, **kwargs: MockRunner())
@@ -410,6 +371,7 @@ class TestConsecutiveFailureAbort:
 
         class MockRunner:
             name = "claude"
+
             async def headless(self, *args, **kwargs):
                 raise RuntimeError("Connection failed")
 
@@ -421,14 +383,6 @@ class TestConsecutiveFailureAbort:
         assert "Error:" in stdout
         assert runner_module._consecutive_failures == 1
 
-    def test_reset_failure_counter(self):
-        """reset_failure_counter resets the counter to 0."""
-        import factory.agents.runner as runner_module
-
-        runner_module._consecutive_failures = 5
-        reset_failure_counter()
-        assert runner_module._consecutive_failures == 0
-
     def test_error_message_is_actionable(self):
         """Error message provides actionable guidance."""
         error = ConsecutiveAgentFailureError(2, "researcher")
@@ -437,7 +391,7 @@ class TestConsecutiveFailureAbort:
         assert "2 consecutive" in msg
         assert "researcher" in msg
         assert "events.jsonl" in msg
-        assert "BOBSHELL_API_KEY" in msg  # hint about the common cause
+        assert "ANTHROPIC_API_KEY" in msg  # hint about the common cause
 
 
 class TestCeoPromptNoBackgroundSpawning:
@@ -452,6 +406,7 @@ class TestCeoPromptNoBackgroundSpawning:
         """CEO prompt must not show `factory agent ... &` pattern."""
         prompt = resolve_prompt("ceo")
         import re
+
         pattern = r"factory\s+agent\s+[^`\n]+\s+&\s*$"
         matches = re.findall(pattern, prompt, re.MULTILINE)
         for match in matches:
@@ -459,22 +414,25 @@ class TestCeoPromptNoBackgroundSpawning:
                 continue
             if "archivist" in match:
                 continue
-            assert "WRONG" in prompt[prompt.find(match) - 50:prompt.find(match)], \
+            assert "WRONG" in prompt[prompt.find(match) - 50 : prompt.find(match)], (
                 f"Found `factory agent ... &` without 'WRONG' context: {match}"
+            )
 
     def test_no_tail_f_for_agent_output(self):
         """CEO prompt must not suggest `tail -f` for agent log output."""
         prompt = resolve_prompt("ceo")
         import re
+
         # Find all tail -f occurrences
         pattern = r"tail\s+-[fF]\s+\S+"
         matches = re.findall(pattern, prompt)
         # All matches should be in a "Forbidden" or "WRONG" context
         for match in matches:
             context_start = max(0, prompt.find(match) - 100)
-            context = prompt[context_start:prompt.find(match) + len(match)]
-            assert any(marker in context for marker in ["WRONG", "Forbidden", "do not"]), \
+            context = prompt[context_start : prompt.find(match) + len(match)]
+            assert any(marker in context for marker in ["WRONG", "Forbidden", "do not"]), (
                 f"Found `tail -f` without forbidden context: {match}"
+            )
 
     def test_has_synchronous_only_rule(self):
         """CEO prompt must explicitly state subagent calls are synchronous."""
@@ -507,9 +465,11 @@ class TestBackgroundDispatch:
 
         class MockRunner:
             name = "claude"
+
             async def headless(self, request):
                 captured_extras.update(request.extras)
                 from factory.models import AgentRunResult
+
                 return AgentRunResult(stdout="ok", return_code=0)
 
         monkeypatch.setattr(runner_module, "get_runner", lambda *args, **kwargs: MockRunner())
@@ -529,9 +489,11 @@ class TestBackgroundDispatch:
 
         class MockRunner:
             name = "claude"
+
             async def headless(self, request):
                 captured_extras.update(request.extras)
                 from factory.models import AgentRunResult
+
                 return AgentRunResult(stdout="ok", return_code=0)
 
         monkeypatch.setattr(runner_module, "get_runner", lambda *args, **kwargs: MockRunner())
@@ -542,22 +504,14 @@ class TestBackgroundDispatch:
     def test_supports_background_on_runner_meta(self):
         """ClaudeRunner metadata has supports_background=True."""
         from factory.runners.claude import ClaudeRunner
-        assert ClaudeRunner.metadata().supports_background is True
 
-    def test_other_runners_no_background(self):
-        """Non-claude runners have supports_background=False."""
-        from factory.runners.bob import BobRunner
-        from factory.runners.codex import CodexRunner
-        from factory.runners.opencode import OpenCodeRunner
-        assert BobRunner.metadata().supports_background is False
-        assert CodexRunner.metadata().supports_background is False
-        assert OpenCodeRunner.metadata().supports_background is False
+        assert ClaudeRunner.metadata().supports_background is True
 
     def test_resolve_background_flag(self, monkeypatch):
         """_resolve_background resolves CLI flag correctly."""
         import argparse
         import factory.user_config
-        from factory.cli import _resolve_background
+        from factory.cli._mode_handlers import _resolve_background
 
         monkeypatch.delenv("FACTORY_BG", raising=False)
         monkeypatch.setattr(factory.user_config, "_cached_config", {})
@@ -572,7 +526,7 @@ class TestBackgroundDispatch:
         """_resolve_background resolves FACTORY_BG env var."""
         import argparse
         import factory.user_config
-        from factory.cli import _resolve_background
+        from factory.cli._mode_handlers import _resolve_background
 
         monkeypatch.setattr(factory.user_config, "_cached_config", {})
         monkeypatch.setenv("FACTORY_BG", "1")
@@ -600,7 +554,7 @@ class TestBgAgents:
         """_resolve_bg_agents resolves CLI flag correctly."""
         import argparse
         import factory.user_config
-        from factory.cli import _resolve_bg_agents
+        from factory.cli._mode_handlers import _resolve_bg_agents
 
         monkeypatch.delenv("FACTORY_BG_AGENTS", raising=False)
         monkeypatch.setattr(factory.user_config, "_cached_config", {})
@@ -615,7 +569,7 @@ class TestBgAgents:
         """_resolve_bg_agents resolves FACTORY_BG_AGENTS env var."""
         import argparse
         import factory.user_config
-        from factory.cli import _resolve_bg_agents
+        from factory.cli._mode_handlers import _resolve_bg_agents
 
         monkeypatch.setattr(factory.user_config, "_cached_config", {})
         monkeypatch.setenv("FACTORY_BG_AGENTS", "1")
@@ -626,7 +580,7 @@ class TestBgAgents:
         """--bg and --bg-agents cannot be used together."""
         import argparse
         import factory.user_config
-        from factory.cli import _resolve_background, _resolve_bg_agents
+        from factory.cli._mode_handlers import _resolve_background, _resolve_bg_agents
 
         monkeypatch.delenv("FACTORY_BG", raising=False)
         monkeypatch.delenv("FACTORY_BG_AGENTS", raising=False)
@@ -649,9 +603,17 @@ class TestBgAgents:
         monkeypatch.setattr(factory.user_config, "_cached_config", {})
 
         args = argparse.Namespace(
-            path=str(tmp_path), bg=True, bg_agents=True,
-            mode="auto", headless=False, prompt=None, focus=None,
-            dir=None, no_github=False, refine=None, profile=None,
+            path=str(tmp_path),
+            bg=True,
+            bg_agents=True,
+            mode="auto",
+            headless=False,
+            prompt=None,
+            focus=None,
+            dir=None,
+            no_github=False,
+            refine=None,
+            profile=None,
         )
         result = cmd_ceo(args)
         assert result == 1
@@ -660,7 +622,7 @@ class TestBgAgents:
         """In cmd_run flow, bg_agents=True forces background=False."""
         import argparse
         import factory.user_config
-        from factory.cli import _resolve_background, _resolve_bg_agents
+        from factory.cli._mode_handlers import _resolve_background, _resolve_bg_agents
 
         monkeypatch.delenv("FACTORY_BG", raising=False)
         monkeypatch.delenv("FACTORY_BG_AGENTS", raising=False)
@@ -686,7 +648,7 @@ class TestBgAgents:
 
         # We can't run cmd_ceo to completion without mocking many things,
         # but we can verify the _resolve_bg_agents + env-setting logic directly
-        from factory.cli import _resolve_bg_agents
+        from factory.cli._mode_handlers import _resolve_bg_agents
 
         args = argparse.Namespace(bg_agents=True)
         result = _resolve_bg_agents(args)
@@ -697,7 +659,7 @@ class TestBgAgents:
         """When bg_agents=True, background should be forced to False."""
         import argparse
         import factory.user_config
-        from factory.cli import _resolve_background, _resolve_bg_agents
+        from factory.cli._mode_handlers import _resolve_background, _resolve_bg_agents
 
         monkeypatch.delenv("FACTORY_BG", raising=False)
         monkeypatch.delenv("FACTORY_BG_AGENTS", raising=False)
@@ -730,9 +692,11 @@ class TestNoGithubPropagation:
 
         class MockRunner:
             name = "claude"
+
             async def headless(self, request):
                 captured_prompt.append(request.prompt)
                 from factory.models import AgentRunResult
+
                 return AgentRunResult(stdout="ok", return_code=0)
 
         monkeypatch.setattr(runner_module, "get_runner", lambda *args, **kwargs: MockRunner())
@@ -755,9 +719,11 @@ class TestNoGithubPropagation:
 
         class MockRunner:
             name = "claude"
+
             async def headless(self, request):
                 captured_prompt.append(request.prompt)
                 from factory.models import AgentRunResult
+
                 return AgentRunResult(stdout="ok", return_code=0)
 
         monkeypatch.setattr(runner_module, "get_runner", lambda *args, **kwargs: MockRunner())
@@ -775,4 +741,3 @@ class TestNoGithubPropagation:
         """FACTORY_NO_GITHUB is not set when --no-github is not passed."""
         monkeypatch.delenv("FACTORY_NO_GITHUB", raising=False)
         assert os.environ.get("FACTORY_NO_GITHUB") is None
-
