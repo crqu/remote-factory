@@ -276,7 +276,7 @@ class TestCheckQaExecution:
                 "type": "agent.completed",
                 "timestamp": "2026-06-27T10:10:00+00:00",
                 "project": "test",
-                "agent": "qa",
+                "agent": "health_checker",
                 "data": {},
             },
         ])
@@ -516,6 +516,38 @@ class TestFormatReview:
         assert "Score Comparison" in body
         assert "n/a" in body
 
+    def test_qa_body_rendered(self):
+        payload = ReviewPayload(
+            verdict="KEEP",
+            reason="All good",
+            score_before=0.8,
+            score_after=0.9,
+            threshold=0.8,
+            guard_results={},
+            precheck_summary="",
+            code_notes=[],
+            qa_body="Found 2 issues:\n- Missing error handling\n- No input validation",
+        )
+        body = format_review(payload)
+        assert "### QA Analysis" in body
+        assert "Found 2 issues:" in body
+        assert "Missing error handling" in body
+
+    def test_qa_body_empty_omitted(self):
+        payload = ReviewPayload(
+            verdict="KEEP",
+            reason="All good",
+            score_before=0.8,
+            score_after=0.9,
+            threshold=0.8,
+            guard_results={},
+            precheck_summary="",
+            code_notes=[],
+            qa_body="",
+        )
+        body = format_review(payload)
+        assert "### QA Analysis" not in body
+
     def test_minimal_payload(self):
         payload = ReviewPayload(
             verdict="KEEP",
@@ -540,7 +572,7 @@ class TestPostReview:
     def test_success(self, mock_run):
         mock_run.return_value = MagicMock(returncode=0)
         assert post_review(42, "body", "KEEP") is True
-        call_args = mock_run.call_args[0][0]
+        call_args = mock_run.call_args_list[0][0][0]
         assert "--approve" in call_args
         assert "42" in call_args
 
@@ -564,9 +596,10 @@ class TestPostReview:
         mock_run.side_effect = [
             MagicMock(returncode=1, stderr="auth error"),
             MagicMock(returncode=0),
+            MagicMock(returncode=0),
         ]
         assert post_review(42, "body", "KEEP") is True
-        assert mock_run.call_count == 2
+        assert mock_run.call_count == 3
         fallback_cmd = mock_run.call_args_list[1][0][0]
         assert fallback_cmd[:3] == ["gh", "pr", "comment"]
 
@@ -632,6 +665,51 @@ class TestCLIParser:
         assert args.verdict == "KEEP"
         assert args.pr == 99
         assert args.dry_run is True
+
+    def test_review_parser_qa_body_file(self):
+        from factory.cli import build_parser
+
+        parser = build_parser()
+        args = parser.parse_args([
+            "review",
+            "--verdict", "KEEP",
+            "--qa-body-file", "/tmp/qa-latest.md",
+        ])
+        assert args.qa_body_file == "/tmp/qa-latest.md"
+
+    def test_cmd_review_qa_body_file(self, tmp_path, capsys):
+        from factory.cli import cmd_review, build_parser
+
+        body_file = tmp_path / "qa-report.md"
+        body_file.write_text("## Health Check\nAll tests pass.")
+
+        parser = build_parser()
+        args = parser.parse_args([
+            "review",
+            "--verdict", "KEEP",
+            "--qa-body-file", str(body_file),
+            "--dry-run",
+        ])
+        result = cmd_review(args)
+        assert result == 0
+        captured = capsys.readouterr()
+        assert "### QA Analysis" in captured.out
+        assert "All tests pass." in captured.out
+
+    def test_cmd_review_qa_body_file_missing(self, tmp_path, capsys):
+        from factory.cli import cmd_review, build_parser
+
+        parser = build_parser()
+        args = parser.parse_args([
+            "review",
+            "--verdict", "KEEP",
+            "--qa-body-file", str(tmp_path / "nonexistent.md"),
+            "--dry-run",
+        ])
+        result = cmd_review(args)
+        assert result == 0
+        captured = capsys.readouterr()
+        assert "### QA Analysis" not in captured.out
 
     def test_review_parser_minimal(self):
         from factory.cli import build_parser
