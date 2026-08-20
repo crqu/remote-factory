@@ -1,27 +1,32 @@
----
-hide:
-  - navigation
----
-
 <p align="center">
-  <img src="assets/refactory_logo.png" alt="re:factory" width="480">
+  <img src="https://raw.githubusercontent.com/akashgit/remote-factory/main/docs/assets/refactory_logo.png" alt="re:factory" width="480">
 </p>
 
-# re:factory
 
-**Describe what you want. re:factory builds it, tests it, and keeps improving it — autonomously.**
+[![CI](https://github.com/akashgit/remote-factory/actions/workflows/ci.yml/badge.svg)](https://github.com/akashgit/remote-factory/actions/workflows/ci.yml)
+[![codecov](https://codecov.io/gh/akashgit/remote-factory/graph/badge.svg)](https://codecov.io/gh/akashgit/remote-factory)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](https://github.com/akashgit/remote-factory/blob/main/LICENSE)
+[![Runner: Claude Code](https://img.shields.io/badge/runner-Claude_Code-7c3aed)](https://docs.anthropic.com/en/docs/claude-code)
+[![Runner: Bob Shell](https://img.shields.io/badge/runner-Bob_Shell-f59e0b)](https://bob.ibm.com)
+[![Runner: OpenAI Codex](https://img.shields.io/badge/runner-OpenAI_Codex-10a37f)](https://openai.com/index/codex/)
+[![Docs](https://img.shields.io/badge/docs-akashgit.github.io-blue)](https://akashgit.github.io/remote-factory/)
 
-You give it a spec file, a rough idea, or an existing codebase. re:factory researches best practices, scaffolds the project, sets up evaluation, and runs a continuous improvement loop — measuring every change and keeping only what makes things better. The agents that do this work learn from every experiment and get sharper over time.
+<p align="center"><b><a href="https://akashgit.github.io/remote-factory/">Full Documentation</a></b></p>
+
+**Describe what you want — re:factory designs and builds it.** Brainstorm an idea from scratch, refine a plan for an existing project, or create entirely new factory modes.
+
+All state is local — per-project in `.factory/` (add to `.gitignore`), global in `~/.factory/`. See [Architecture](architecture.md) for the full deep-dive.
 
 ```bash
-# Build — have a fleshed-out idea? Pass the file.
-factory ceo ~/ideas/weather-dashboard.md
-
-# Design — just starting to think about it? Brainstorm first.
+# Design — brainstorm an idea, refine it, then build
 factory ceo "distributed eval runner" --mode design
 
-# Research — have a metric to optimize? re:factory runs experiments.
-factory ceo "SWE-bench solver agent" --mode research
+# Create — build new factory modes and pipelines
+factory ceo /path/to/factory --mode create --focus "PR validation pipeline"
+
+# Build — have a fleshed-out idea? Pass the file.
+factory ceo ~/ideas/weather-dashboard.md
 
 # Improve — point it at any codebase
 factory ceo ~/my-project
@@ -30,18 +35,20 @@ factory ceo ~/my-project
 factory ceo ~/my-project --focus "add WebSocket support"
 ```
 
+---
+
 ## How It Works
 
 ```mermaid
 graph LR
-    A["🔍 Researcher<br><i>observe</i>"] --> B["🎯 Strategist<br><i>hypothesize</i>"]
-    B --> C["🔨 Builder<br><i>implement</i>"]
-    C --> RV["🛡️ Reviewer<br><i>guard</i>"]
-    RV --> D["📊 Evaluator<br><i>measure</i>"]
+    A["Researcher<br><i>observe</i>"] --> B["Strategist<br><i>hypothesize</i>"]
+    B --> C["Builder<br><i>implement</i>"]
+    C --> RV["Reviewer<br><i>guard</i>"]
+    RV --> D["Evaluator<br><i>measure</i>"]
     D --> E{"CEO<br><i>decide</i>"}
-    E -- "score ↑" --> F["✅ KEEP"]
-    E -- "score ↓" --> G["↩️ REVERT"]
-    F --> H["📝 Archivist<br><i>record</i>"]
+    E -- "score up" --> F["KEEP"]
+    E -- "score down" --> G["REVERT"]
+    F --> H["Archivist<br><i>record</i>"]
     G --> H
     H -.-> A
 
@@ -50,9 +57,74 @@ graph LR
     style G fill:#e53935,color:#fff,stroke:#c62828
 ```
 
-A CEO agent orchestrates eight specialists — Researcher, Strategist, Builder, Reviewer, Evaluator, Archivist, Refiner, and Failure Analyst — each running as an independent [Claude Code](https://docs.anthropic.com/en/docs/claude-code) subprocess. The Researcher searches the web and reads prior knowledge from the archive. The Strategist generates ranked hypotheses and also handles design-mode ideation. The Builder implements one on an experiment branch. The Evaluator scores before and after. The CEO decides keep or revert. The Archivist records everything to `.factory/archive/` and regenerates performance reports for cross-project learning. In design mode, the Strategist synthesizes research into a buildable plan through user feedback. In research mode, the Failure Analyst classifies run failures to guide targeted hypothesis generation.
+A CEO agent orchestrates eight specialists — Researcher, Strategist, Builder, Reviewer, Evaluator, Archivist, Refiner, and Failure Analyst — each running as an independent [Claude Code](https://docs.anthropic.com/en/docs/claude-code) subprocess. The Researcher searches the web and reads prior knowledge from the archive. The Strategist generates ranked hypotheses and handles design-mode ideation. The Builder implements one on an experiment branch. The Evaluator scores before and after. The CEO decides keep or revert. The Archivist records everything to `.factory/archive/` and regenerates performance reports for cross-project learning. In design mode, the Strategist synthesizes research into a buildable plan through user feedback. In research mode, the Failure Analyst classifies run failures to guide targeted hypothesis generation.
 
-## Workflows
+---
+
+## Design Mode
+
+### Design — brainstorm before building
+
+Design mode is the primary way to use re:factory. It researches the space, drafts a structured plan via the Strategist, and lets you iterate on it before any code is written.
+
+**From a raw idea** — describe what you want and refine it into a buildable spec:
+
+```bash
+factory ceo "distributed eval runner" --mode design
+factory ceo "Build a REST API for bookmark management" --mode design
+```
+
+**From a spec file** — for longer, more detailed descriptions, write your idea to a `.md` file and pass the path:
+
+> **Tip:** For detailed ideas with multiple paragraphs, requirements, or research notes, use a spec file instead of a quoted string. There's no length limit on file content.
+
+```bash
+factory ceo ~/ideas/weather-dashboard.md --mode design
+factory ceo ~/ideas/my-app-spec.md --mode design
+```
+
+**On an existing project** — study the backlog, eval scores, open issues, and experiment history, then discuss what to work on before executing:
+
+```bash
+factory ceo ~/factory-projects/my-app --mode design
+```
+
+**Seed the conversation with a topic** — use `--focus` to start the discussion around a specific area:
+
+```bash
+factory ceo ~/factory-projects/my-app --mode design --focus "auth layer"
+factory ceo ~/my-app --mode design --focus 42                       # GitHub issue
+factory ceo ~/my-app --mode design --focus "owner/repo#42"          # Issue shorthand
+factory ceo ~/my-app --mode design --focus '111 and 112'            # Multiple issues
+factory ceo ~/my-app --mode design --focus 'issue 42, issue 43'    # With 'issue' keyword
+```
+
+---
+
+## Create Your Own Factory/Mode
+
+Create mode lets you build new factory modes — new workflows, new pipelines, new factories. Pass a description via `--focus` to tell the CEO what mode to create. It's fully interactive — the CEO researches existing patterns, synthesizes a workflow spec, gets your approval, then implements everything: workflow definition, SKILL.md, CLI wiring, and tests.
+
+```bash
+factory ceo /path/to/factory --mode create --focus "a mode that validates PRs with multi-stage checks"
+```
+
+To update an existing mode, prefix `--focus` with the mode name and a colon. The name before the colon is matched against registered workflows — if it matches, the CEO enters update mode instead of creating a new one:
+
+```bash
+factory ceo /path/to/factory --mode create --focus "improve: add plateau detection after 3 consecutive reverts"
+factory ceo /path/to/factory --mode create --focus "build: add a code review gate after the builder"
+```
+
+Without a colon, `--focus` always creates a new mode.
+
+The pipeline: **3 parallel researchers** (existing patterns, intent analysis, best practices) → **Strategist** synthesizes a workflow spec → **you approve** (like design mode) → **Builder** implements → **QA** verifies end-to-end → **PR**.
+
+Point it at the factory repo itself to extend re:factory with custom pipelines.
+
+---
+
+## Other Workflows
 
 ### Build — start from an idea
 
@@ -77,17 +149,11 @@ Point it at any codebase. Each cycle observes the project, hypothesizes changes,
 
 ```bash
 factory ceo ~/my-project --focus "add authentication middleware"
+factory ceo ~/my-project --focus 42              # Target GitHub issue #42
+factory ceo ~/my-project --focus '111 and 112'   # Multiple issues
 ```
 
-When you know exactly what you want, `--focus` pins a single backlog item, generates one hypothesis, runs one experiment, and exits. The entire pipeline is scoped to that single target.
-
-### Design — brainstorm before building
-
-```bash
-factory ceo "distributed eval runner" --mode design
-```
-
-Have a rough idea? Design mode researches the space, drafts a structured plan via the Strategist, and lets you iterate on it before any code is written.
+When you know exactly what you want, `--focus` pins a single backlog item, generates one hypothesis, runs one experiment, and exits.
 
 ### Research — optimize a metric iteratively
 
@@ -96,41 +162,74 @@ factory ceo "SWE-bench solver agent" --mode research
 factory ceo ~/my-research-project --mode research
 ```
 
-For projects with a measurable target metric (benchmark accuracy, solve rate, query precision). Research mode replaces the standard Improve loop with a specialized cycle: Baseline → Failure Analyst → Researcher → Strategist → Builder → Run → Verdict. Leakage guards prevent ground truth from contaminating hypotheses, and monotonic improvement ensures the metric never regresses below the previous best. See [Getting Started](getting-started.md#research-mode-in-detail) for the full picture.
+For projects with a measurable target metric (benchmark accuracy, solve rate, query precision). Research mode replaces the standard Improve loop with a specialized cycle: Baseline → Failure Analyst → Researcher → Strategist → Builder → Run → Verdict. See [Getting Started](getting-started.md#research-mode-in-detail) for the full picture.
+
+### Outer Loop — evolve workflow topologies
+
+```bash
+factory outer-loop calibrate ~/my-factory \
+  --benchmark featurebench \
+  --population-size 3 \
+  --project-dir /path/to/benchmark-instance \
+  --test-command "pytest tests/ -v"
+
+factory ceo ~/my-factory --mode outer-loop --headless
+```
+
+The outer loop evolves the factory's own workflow DAGs against benchmarks. Starting from a simple seed (e.g. builder-only), it mutates workflow structure (adding nodes, changing edges, tweaking prompts), evaluates each candidate on a real benchmark instance, and selects for higher test pass rates. See the [Outer Loop guide](outer-loop.md) for full architecture and CLI reference.
 
 ### Headless & continuous loop
 
-For unattended operation — scripting, cron jobs, or always-on machines:
-
 ```bash
-# Headless — pipe mode, no interaction
-factory ceo ~/my-project --headless
-
-# Loop — continuous improvement (default: every 30 min)
-factory run ~/my-project --loop
-
-# Detached tmux — loop in the background
-factory tmux ~/my-project --loop
+factory ceo ~/my-project --headless            # No interaction
+factory run ~/my-project --loop                 # Continuous improvement
+factory tmux ~/my-project --loop                # Detached tmux session
 ```
 
-`--headless` disables the interactive session. `--loop` wraps the CEO in a heartbeat loop: run one cycle, sleep, repeat. Combine with `factory tmux` to leave re:factory running on an always-on machine. See [Getting Started](getting-started.md) for full details.
+---
 
 ## Quick Start
 
-```bash
-# Install from source (recommended — re:factory evolves fast)
-git clone https://github.com/akashgit/remote-factory.git
-cd remote-factory && uv sync && uv tool install -e .
+**Prerequisites:** Python 3.11+, [uv](https://docs.astral.sh/uv/#installation), and [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (installed and authenticated).
 
-# Register the CEO as a Claude Code agent
-factory install
+### Quick Install
+
+```bash
+uv tool install git+https://github.com/akashgit/remote-factory.git
 ```
 
-**Prerequisites:** Python 3.11+ and [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (installed and authenticated). No external services, databases, or Obsidian required — re:factory stores all state locally.
+### Development Install
 
-Per-project state lives in `.factory/` (experiment history, strategy, archive notes). Global state lives in `~/.factory/` (project registry, evolved playbooks). Projects are auto-registered when experiments begin — no manual setup needed. See [Setup Guide](setup.md) for environment variables and authentication options.
+```bash
+git clone https://github.com/akashgit/remote-factory.git
+cd remote-factory
+uv sync
+uv tool install -e .
+```
+
+Then start with one of the two main workflows:
+
+```bash
+# Design — brainstorm an idea, refine it, then build
+factory ceo "my idea" --mode design
+
+# Improve an existing project — use design mode with a focus area
+factory ceo /path/to/project --mode design --focus "issue # or area to improve"
+```
+
+See the [full setup guide](setup.md) for authentication, environment variables, and justification for why we install globally.
+
+---
 
 ## Self-Evolving Agents
+
+| I want to… | Command |
+|---|---|
+| **Start from a raw idea** | `factory ceo "my idea" --mode design` |
+| **Improve an existing project** | `factory ceo /path/to/project --mode design --focus "issue # or area to improve"` |
+| **Target multiple issues** | `factory ceo /path/to/project --focus '111 and 112'` |
+| **Create a new factory mode** | `factory ceo /path/to/factory --mode create --focus "mode description"` |
+| **Update an existing mode** | `factory ceo /path/to/factory --mode create --focus "improve: add plateau detection"` |
 
 re:factory doesn't just improve your project — it improves *itself*. Every keep/revert decision becomes training data for the next cycle.
 
@@ -154,7 +253,9 @@ Each agent accumulates behavioral rules — DOs and DON'Ts — with evidence cou
 factory ceo ~/my-project --mode meta
 ```
 
-See [Self-Improvement Loop](self-improvement.md) for the full picture — how the CEO tracks agents, how cross-project learning works, and how the CEO improves itself. See [ACE Playbook Evolution](ace.md) for the playbook mechanics.
+See [Self-Improvement Loop](self-improvement.md) for the full picture. See [ACE Playbook Evolution](ace.md) for the playbook mechanics.
+
+---
 
 ## Architecture
 
@@ -179,7 +280,21 @@ graph TB
     style cli fill:#e8f5e9,stroke:#43a047
 ```
 
-## The Eval System
+re:factory is a three-layer system:
+
+**Layer 1 — Python CLI** (`factory/`): Pure tools that don't make decisions. Eval runner, strategy engine, experiment store, discovery, event logging. Entry point: `factory --help`.
+
+**Layer 2 — CEO Agent** (`factory/agents/prompts/ceo.md`): The orchestrator. Detects project state, spawns specialist agents, and makes the keep/revert decision for each experiment. Mode-specific playbooks are auto-generated from workflow graph definitions.
+
+**Layer 3 — Specialist Agents** (`factory/agents/`): Eight independent Claude Code subprocesses — Researcher, Strategist, Builder, Reviewer, Evaluator, Archivist, Refiner, and Failure Analyst. Each has a focused prompt, receives context from the CEO, and returns structured output. Agent prompts support per-project overrides via `.factory/agents/<role>.md`.
+
+Data flows down: the CEO calls the CLI for eval, store, and guard operations. Agents call nothing — they produce text that the CEO interprets.
+
+See [Architecture](architecture.md) for the full deep-dive.
+
+---
+
+## Eval System
 
 ```mermaid
 graph LR
@@ -193,12 +308,12 @@ graph LR
         P1["your custom metrics<br>benchmarks · latency<br>accuracy · win rate"]
     end
 
-    hygiene --> M["⚖️ Weighted<br>Composite"]
+    hygiene --> M["Weighted<br>Composite"]
     growth --> M
     project --> M
-    M --> S{"score ≥<br>threshold?"}
-    S -- "yes" --> K["✅ Keep"]
-    S -- "no" --> R["↩️ Revert"]
+    M --> S{"score >=<br>threshold?"}
+    S -- "yes" --> K["Keep"]
+    S -- "no" --> R["Revert"]
 
     style hygiene fill:#e8eaf6,stroke:#5c6bc0
     style growth fill:#fff3e0,stroke:#ff8f00
@@ -207,11 +322,17 @@ graph LR
     style R fill:#e53935,color:#fff
 ```
 
+Every change is measured by a composite score across three tiers:
+
 | Tier | What it measures | Examples |
 |------|-----------------|---------|
-| **Hygiene** (6 dimensions) | Code quality basics | Tests, lint, type checking, coverage |
-| **Growth** (5 dimensions) | Capability evolution | API surface area, experiment diversity, observability |
+| **Hygiene** (6 dimensions) | Code quality basics | Tests, lint, type checking, coverage, guards, config |
+| **Growth** (5 dimensions) | Capability evolution | API surface area, experiment diversity, observability, research effectiveness |
 | **Project** (user-defined) | Domain-specific metrics | Benchmark accuracy, latency, win rate |
+
+On first run, `factory discover` auto-detects your project's language and framework to generate the eval profile. The weighted composite of all dimensions determines whether each experiment is kept or reverted. See [Eval System](eval.md) for scoring details, weights, and guards.
+
+---
 
 ## Built with re:factory
 
@@ -229,6 +350,191 @@ re:factory has shipped something every day for the last 30 days — products, re
 | **re:factory itself** | re:factory runs on itself in meta mode — its own agent playbooks are evolved from its own experiment outcomes | Meta |
 
 Built something with re:factory? [Open a PR](https://github.com/akashgit/remote-factory/pulls) to add it here.
+
+---
+
+## CLI Quick Reference
+
+```bash
+# Design — brainstorm and build
+factory ceo "idea" --mode design                              # Design from a raw idea
+factory ceo ~/ideas/spec.md --mode design                     # Design from a spec file
+factory ceo <path> --mode design                              # Design improvements for existing project
+factory ceo <path> --mode design --focus "topic"              # Seed with a specific topic
+
+# Create — extend the factory
+factory ceo <path> --mode create --focus "description"        # Create a new factory mode
+factory ceo <path> --mode create --focus "mode: change"       # Update an existing mode
+```
+
+See `factory --help` for the complete list.
+
+---
+
+## Runners
+
+re:factory supports multiple CLI backends. Default is Claude Code — switch with `--runner` or `FACTORY_RUNNER`:
+
+```bash
+# Direct
+CODEX_API_KEY="..." factory ceo /path --runner codex
+BOBSHELL_API_KEY="..." factory ceo /path --runner bob
+
+# Via config.toml profile (persistent)
+factory ceo /path --profile codex
+```
+
+Configure profiles in `~/.factory/config.toml`:
+
+```toml
+[credentials.codex]
+FACTORY_RUNNER = "codex"
+CODEX_API_KEY = "..."
+
+[credentials.bob]
+FACTORY_RUNNER = "bob"
+BOBSHELL_API_KEY = "..."
+```
+
+Run `factory config show` to see resolved config, or `factory config edit` to open the file. See [Setup Guide](setup.md) for full details.
+
+---
+
+## LLM Tracing (LangFuse)
+
+LangFuse provides LLM observability and tracing — track agent invocations, token usage, and execution flow across all factory runs.
+
+### Quick Start
+
+```bash
+# Start LangFuse services
+scripts/langfuse-setup start
+
+# Set the env vars the factory needs
+export LANGFUSE_HOST=http://localhost:3000
+export LANGFUSE_BASE_URL=http://localhost:3000
+export LANGFUSE_PUBLIC_KEY=pk-lf-dev-local-key
+export LANGFUSE_SECRET_KEY=sk-lf-dev-local-key
+export TELEMETRY_PLATFORM=langfuse
+```
+
+The dev credentials above match the docker-compose setup. Add them to your `~/.bashrc` or `~/.zshrc` to persist across sessions.
+
+### Viewing Traces
+
+1. Start LangFuse: `scripts/langfuse-setup start`
+2. Run the factory: `factory ceo /path/to/project`
+3. Open `http://localhost:3000` in your browser
+4. Login: `dev@localhost.local` / `devpassword123`
+
+### CLI Commands
+
+```bash
+scripts/langfuse-setup start    # Start LangFuse services
+scripts/langfuse-setup stop     # Stop services
+scripts/langfuse-setup status   # Show status and credentials
+```
+
+### Requirements
+
+- **Docker** or **Podman** — any of `docker compose`, `docker-compose`, or `podman-compose` works
+
+### Disabling Tracing
+
+To disable tracing without stopping LangFuse:
+```bash
+export LANGFUSE_TRACING_ENABLED=false
+```
+
+For LLM connection setup, trace structure details, and troubleshooting, see [`infra/langfuse/README.md`](https://github.com/akashgit/remote-factory/blob/main/infra/langfuse/README.md).
+
+---
+
+## Install as a Claude Code Plugin
+
+re:factory is also distributed as a fully-bundled [Claude Code plugin](https://docs.claude.com/en/docs/claude-code/plugins) — agents, skills, and slash commands packaged together. A GitHub Actions workflow rebuilds the `plugins` branch of this repo on every push to `main`, so it always tracks the latest generated artifacts.
+
+From inside Claude Code:
+
+```text
+/plugin marketplace add akashgit/remote-factory#plugins
+/plugin install factory@remote-factory
+/reload-plugins
+```
+
+Once installed, the plugin exposes:
+
+- The `/factory:implement` slash command (entry point for the multi-agent pipeline).
+- Namespaced subagents — invoke with `factory:ceo`, `factory:researcher`, `factory:builder`, etc.
+- The bundled skills under `.agents/skills/` (e.g. `pipeline-subagents`, `implement`).
+
+The plugin still shells out to the `factory` CLI for the heavy lifting, so you'll need the `factory` package installed globally as described in [Quick Start](#quick-start).
+
+To update later: `/plugin marketplace update remote-factory`. To remove: `/plugin uninstall factory@remote-factory`.
+
+---
+
+## Plugin Agents
+
+If you'd rather skip the marketplace and just register the specialist agents as standalone Claude Code (or Codex) subagents, use the built-in installer:
+
+```bash
+factory install                   # Install all 9 agents to ~/.claude/agents/
+factory install --runner codex    # Or install Codex TOML agents to ~/.codex/agents/
+claude --agent factory-ceo "improve this project"
+claude --agent factory-researcher "study the auth system"
+```
+
+This path only ships the agent prompts (no skills, no slash commands) and is independent of the plugin marketplace install above.
+
+---
+
+## Verified Skill Generation
+
+Workflow graphs (Pydantic definitions) are converted to SKILL.md prose files that the CEO follows at runtime. This conversion goes through a verified pipeline to prevent information loss:
+
+```
+Workflow (Pydantic) → templatize → review agent → guard → split
+                         |              |           |        |
+                    {{slot::default}}   opus    structural   SKILL.md +
+                    + annotations     refines    diff check  annotations.yaml
+```
+
+The pipeline produces two artifacts per workflow:
+- **SKILL.md** — clean prose the CEO reads at runtime
+- **SKILL.annotations.yaml** — structured metadata per node for programmatic verification
+
+Regenerate all skills after changing workflow definitions:
+
+```bash
+factory workflow export-skills
+```
+
+A regression test (`test_annotations_match_source`) runs in CI to catch drift between workflow definitions and exported skills.
+
+---
+
+## Documentation
+
+| Doc | What's in it |
+|-----|-------------|
+| [Setup Guide](setup.md) | Installation, authentication, environment variables |
+| [Getting Started](getting-started.md) | Lifecycle walkthrough, research mode details, factory.md config |
+| [Architecture](architecture.md) | Three-layer system, agent roles, state machine, data flow |
+| [Eval System](eval.md) | Hygiene/growth/project tiers, scoring, guards, precheck |
+| [Configuration](configuration.md) | `factory.md` reference — all sections and options |
+| [ACE Self-Improvement](ace.md) | How re:factory evolves its own agent playbooks |
+| [Contributing](contributing.md) | Dev setup, code style, testing, PR workflow |
+| [Contributing Benchmarks](contributing-benchmarks.md) | How to add new benchmarks: workflow structure, Harbor setup, CI integration |
+
+## Development
+
+```bash
+uv sync --all-groups              # Install all deps including dev
+pytest -v                         # Full test suite
+ruff check .                      # Lint
+mypy factory/                     # Type check
+```
 
 ## License
 

@@ -130,20 +130,6 @@ def eval_type_check(project_path: Path) -> dict:
 # ── Dimension 4: coverage (weight 0.25) ───────────────────────────
 
 
-def eval_coverage(project_path: Path) -> dict:
-    """Run test coverage across detected sub-projects."""
-    sub_projects = _find_sub_projects(project_path)
-    fragments = []
-    for sp in sub_projects:
-        for evaluator in detect_languages(sp):
-            result = evaluator.run_coverage(sp)
-            if result is not None:
-                fragments.append(result)
-    if not fragments:
-        return _neutral("coverage", "no coverage tool detected")
-    return _aggregate(fragments, "coverage")
-
-
 # ── Dimension 5: config_parser (weight 0.10) ──────────────────────
 
 
@@ -302,13 +288,47 @@ def eval_architecture(project_path: Path) -> dict:
     bottleneck = data.get("bottleneck", "unknown")
     passed = result.returncode == 0
 
-    return {
+    arch_result: dict = {
         "name": "architecture",
         "score": round(score, 4),
         "weight": HYGIENE_WEIGHTS["architecture"],
         "passed": passed,
         "details": f"quality_signal={quality_signal}/10000, bottleneck={bottleneck}",
     }
+
+    scan_metrics = _run_sentrux_scan(project_path)
+    if scan_metrics:
+        arch_result["scan_metrics"] = scan_metrics
+
+    return arch_result
+
+
+def _run_sentrux_scan(project_path: Path) -> dict | None:
+    """Run ``sentrux scan .`` and return the 5 individual metrics, or None on failure."""
+    try:
+        result = subprocess.run(
+            ["sentrux", "scan", "."],
+            cwd=project_path,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+
+    try:
+        data = json.loads(result.stdout.strip())
+    except (json.JSONDecodeError, ValueError):
+        return None
+
+    metric_keys = ("modularity", "acyclicity", "depth", "equality", "redundancy")
+    metrics = {}
+    for key in metric_keys:
+        val = data.get(key)
+        if val is not None:
+            metrics[key] = round(float(val), 4)
+
+    return metrics if metrics else None
 
 
 # ── Public API ─────────────────────────────────────────────────────
@@ -327,8 +347,16 @@ def _collect_test_and_coverage(project_path: Path, timeout: int = 300) -> tuple[
             if cov_frag is not None:
                 cov_fragments.append(cov_frag)
 
-    test_result = _aggregate(test_fragments, "tests") if test_fragments else _neutral("tests", "no test suite detected")
-    cov_result = _aggregate(cov_fragments, "coverage") if cov_fragments else _neutral("coverage", "no coverage tool detected")
+    test_result = (
+        _aggregate(test_fragments, "tests")
+        if test_fragments
+        else _neutral("tests", "no test suite detected")
+    )
+    cov_result = (
+        _aggregate(cov_fragments, "coverage")
+        if cov_fragments
+        else _neutral("coverage", "no coverage tool detected")
+    )
     return test_result, cov_result
 
 

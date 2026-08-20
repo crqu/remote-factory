@@ -9,6 +9,15 @@ import pytest
 PROMPTS_DIR = Path(__file__).parent.parent / "factory" / "agents" / "prompts"
 
 
+def _generate_build_skill() -> str:
+    from factory.workflow.definitions import register_all
+    from factory.workflow.skill_export import workflow_to_skill_md
+    from factory.workflow.splitter import resolve_to_clean
+
+    wfs = register_all()
+    return resolve_to_clean(workflow_to_skill_md(wfs["build"]))
+
+
 @pytest.fixture
 def strategist_prompt() -> str:
     return (PROMPTS_DIR / "strategist.md").read_text()
@@ -31,7 +40,7 @@ class TestStrategistPrompt:
     def test_has_design_space_section(self, strategist_prompt: str) -> None:
         assert "## Design Space Exploration" in strategist_prompt
 
-    def test_lists_all_10_dimensions(self, strategist_prompt: str) -> None:
+    def test_lists_all_dimensions(self, strategist_prompt: str) -> None:
         dimensions = [
             "Features", "Bug fixes", "Instrumentation", "Flow changes",
             "New agents", "Prompt engineering", "Eval improvements",
@@ -145,16 +154,14 @@ class TestCeoPrompt:
 
     def test_build_mode_has_full_pipeline(self, ceo_prompt: str) -> None:
         """Build workflow skill has researcher, strategist, and builder phases."""
-        skill_path = Path(__file__).parent.parent / "skills" / "workflow-build" / "SKILL.md"
-        build_skill = skill_path.read_text()
+        build_skill = _generate_build_skill()
         assert "researcher" in build_skill.lower()
         assert "strategist" in build_skill.lower()
         assert "builder" in build_skill.lower()
 
     def test_build_mode_does_not_skip_to_builder(self, ceo_prompt: str) -> None:
         """Build workflow skill includes research and strategy phases before builder."""
-        skill_path = Path(__file__).parent.parent / "skills" / "workflow-build" / "SKILL.md"
-        build_skill = skill_path.read_text()
+        build_skill = _generate_build_skill()
         researcher_pos = build_skill.lower().index("researcher")
         builder_pos = build_skill.lower().index("builder")
         assert researcher_pos < builder_pos
@@ -190,15 +197,16 @@ class TestCeoPrompt:
         assert "ceo-verdict" in ceo_prompt
 
     def test_build_mode_has_builder_review(self, ceo_prompt: str) -> None:
-        """Build workflow skill has QA agent after builder."""
+        """Build workflow skill has deep-qa specialist agents after builder."""
         from factory.workflow.definitions import register_all
         wfs = register_all()
         build = wfs["build"]
-        has_qa = any(
-            hasattr(n, "role") and n.role.value == "qa"
+        deep_qa_roles = {"health_checker", "code_reviewer", "adversarial_tester"}
+        has_deep_qa = any(
+            hasattr(n, "role") and n.role.value in deep_qa_roles
             for n in build.nodes.values()
         )
-        assert has_qa, "Build workflow must have QA node"
+        assert has_deep_qa, "Build workflow must have deep-qa specialist nodes"
 
     def test_improve_mode_has_builder_pr_review(self, ceo_prompt: str) -> None:
         """CEO prompt references PR review before proceeding."""
@@ -217,27 +225,28 @@ class TestCeoPrompt:
     # ── E2E Verification Gate tests ──────────────────────────────
 
     def test_build_mode_has_e2e_gate(self, ceo_prompt: str) -> None:
-        """Build workflow skill has QA agent for E2E verification."""
+        """Build workflow skill has deep-qa specialists for E2E verification."""
         from factory.workflow.definitions import register_all
         wfs = register_all()
         build = wfs["build"]
-        has_qa = any(
-            hasattr(n, "role") and n.role.value == "qa"
+        deep_qa_roles = {"health_checker", "code_reviewer", "adversarial_tester"}
+        has_deep_qa = any(
+            hasattr(n, "role") and n.role.value in deep_qa_roles
             for n in build.nodes.values()
         )
-        assert has_qa
+        assert has_deep_qa
 
     def test_e2e_gate_before_improve(self, ceo_prompt: str) -> None:
-        """Build workflow has QA after builder in topological order."""
+        """Build workflow has fork_qa (QA entry) after builder in topological order."""
         from factory.workflow.skill_export import _topological_sort
         from factory.workflow.definitions import register_all
         wfs = register_all()
         build = wfs["build"]
         order = _topological_sort(build)
-        builder_ids = [nid for nid in order if "builder" in nid]
-        qa_ids = [nid for nid in order if "qa" in nid]
-        if builder_ids and qa_ids:
-            assert order.index(builder_ids[0]) < order.index(qa_ids[0])
+        builder_ids = [nid for nid in order if nid == "builder"]
+        fork_ids = [nid for nid in order if nid == "fork_qa"]
+        if builder_ids and fork_ids:
+            assert order.index(builder_ids[0]) < order.index(fork_ids[0])
 
     def test_e2e_gate_asks_user_for_input(self, ceo_prompt: str) -> None:
         """CEO prompt communicates with user in foreground mode."""
@@ -299,13 +308,13 @@ class TestCeoPrompt:
 
     def test_plan_loop_spawns_researcher(self, ceo_prompt: str) -> None:
         """Build workflow skill includes researcher agent."""
-        skill_path = Path(__file__).parent.parent / "skills" / "workflow-build" / "SKILL.md"
-        assert "researcher" in skill_path.read_text().lower()
+        build_skill = _generate_build_skill()
+        assert "researcher" in build_skill.lower()
 
     def test_plan_loop_spawns_strategist(self, ceo_prompt: str) -> None:
         """Build workflow skill includes strategist agent."""
-        skill_path = Path(__file__).parent.parent / "skills" / "workflow-build" / "SKILL.md"
-        assert "strategist" in skill_path.read_text().lower()
+        build_skill = _generate_build_skill()
+        assert "strategist" in build_skill.lower()
 
     def test_plan_loop_has_iteration_limit(self, ceo_prompt: str) -> None:
         """Build workflow has gate nodes with RELOOP edges (iteration limits)."""
@@ -318,8 +327,8 @@ class TestCeoPrompt:
 
     def test_plan_loop_persists_spec(self, ceo_prompt: str) -> None:
         """Build workflow skill references current.md for strategy."""
-        skill_path = Path(__file__).parent.parent / "skills" / "workflow-build" / "SKILL.md"
-        assert "current.md" in skill_path.read_text()
+        build_skill = _generate_build_skill()
+        assert "current.md" in build_skill
 
     def test_plan_loop_transitions_to_build(self, ceo_prompt: str) -> None:
         """Build workflow has builder after strategist in graph order."""
@@ -343,6 +352,18 @@ class TestCeoPrompt:
             for n in build.nodes.values()
         )
         assert has_archivist
+
+    def test_forbids_native_agent_tool(self, ceo_prompt: str) -> None:
+        """CEO prompt explicitly forbids using Claude Code's native Agent tool."""
+        assert "native" in ceo_prompt.lower() or "Agent" in ceo_prompt
+        assert "disallowedTools" in ceo_prompt or "--disallowedTools" in ceo_prompt
+
+    def test_forbidden_actions_list_agent_tool(self, ceo_prompt: str) -> None:
+        """The Forbidden Actions list includes native Agent tool prohibition."""
+        forbidden_section_start = ceo_prompt.index("**Forbidden Actions")
+        forbidden_section = ceo_prompt[forbidden_section_start:forbidden_section_start + 800]
+        assert "Agent" in forbidden_section
+        assert "factory agent" in forbidden_section
 
 
 # ── Strategist Ideation Mode ─────────────────────────────────────
