@@ -7,14 +7,28 @@
 | Python | 3.11+ | System or [pyenv](https://github.com/pyenv/pyenv) |
 | [Claude Code](https://docs.anthropic.com/en/docs/claude-code) | Latest | `npm install -g @anthropic-ai/claude-code` |
 | Node.js | 18+ | Required for Claude Code and MCP servers |
-| [uv](https://docs.astral.sh/uv/) | Latest | `curl -LsSf https://astral.sh/uv/install.sh \| sh` (for dev install) |
+| [uv](https://docs.astral.sh/uv/) | Latest | `curl -LsSf https://astral.sh/uv/install.sh \| sh` (auto-installed by Option A) |
 | tmux | Any | `brew install tmux` (optional, for long-running sessions) |
 
 **Claude Code must be installed and authenticated.** re:factory spawns `claude` as subprocesses — it does not call the Claude API directly. However you've authenticated Claude Code (API key, Vertex AI, etc.) is how re:factory will access Claude.
 
 ## Installation
 
-### Option A: From source (recommended)
+Install re:factory globally so the `factory` command is available everywhere on your machine. This is important because factory creates worktrees that are not guaranteed to inherit the local environment, but we need factory agents to be able to correctly call factory commands via CLI regardless of the location of the git worktree.
+
+### Option A: One-liner (recommended; installs `uv` if necessary)
+
+```bash
+curl -sSf https://raw.githubusercontent.com/akashgit/remote-factory/main/install.sh | bash
+```
+
+### Option B: `uv`
+
+```bash
+uv tool install git+https://github.com/akashgit/remote-factory.git
+```
+
+### Option C: From source (for development)
 
 re:factory evolves fast — installing from source lets you `git pull` to stay current.
 
@@ -25,25 +39,11 @@ uv sync
 uv tool install -e .
 ```
 
-### Option B: From pip
-
-```bash
-pip install git+https://github.com/akashgit/remote-factory.git
-```
-
-### Option C: One-liner
-
-```bash
-curl -sSf https://raw.githubusercontent.com/akashgit/remote-factory/main/install.sh | bash
-```
-
 ### Verify
 
 ```bash
 factory --help
 ```
-
-If running from source without `uv tool install`, prefix commands with `uv run` (e.g., `uv run factory ceo "..."`). If you've installed the CLI, bare `factory` works directly.
 
 ## CEO Agent Registration
 
@@ -116,16 +116,8 @@ re:factory inherits Claude Code's authentication. Configure whichever method you
 | `FACTORY_PLAYBOOKS_DIR` | Directory for ACE-evolved agent playbooks | `~/.factory/playbooks` |
 | `FACTORY_REGISTRY_DIR` | Override global registry location | `~/.factory` |
 | `FACTORY_VAULT_PATH` | Legacy: path to Obsidian vault (optional, for Archivist) | *(unset — not needed)* |
-| `FACTORY_RUNNER` | CLI backend: `claude` or `bob` | `claude` |
+| `FACTORY_RUNNER` | CLI backend | `claude` |
 | `FACTORY_RUNNER_QUIET` | Suppress runner output (`1` to enable) | *(unset)* |
-
-### Bob Shell (alternative runner)
-
-| Variable | Purpose | Default |
-|----------|---------|---------|
-| `BOBSHELL_API_KEY` | Bob Shell API key | *(required if using Bob)* |
-| `FACTORY_BOB_DRY_RUN` | Test mode — no API calls (`1` to enable) | *(unset)* |
-| `FACTORY_BOB_MAX_INVOCATIONS_PER_CYCLE` | Per-cycle invocation ceiling | `8` |
 
 ### Notifications (optional)
 
@@ -146,14 +138,12 @@ re:factory inherits Claude Code's authentication. Configure whichever method you
 ```bash
 # 1. Install tooling
 npm install -g @anthropic-ai/claude-code     # Claude Code
-curl -LsSf https://astral.sh/uv/install.sh | sh  # uv (optional, for dev install)
 
 # 2. Authenticate Claude Code (if not already done)
 claude  # follow the prompts
 
-# 3. Install re:factory
-git clone https://github.com/akashgit/remote-factory.git
-cd remote-factory && uv sync && uv tool install -e .
+# 3. Install re:factory globally
+uv tool install git+https://github.com/akashgit/remote-factory.git
 
 # 4. Register CEO agent
 factory install

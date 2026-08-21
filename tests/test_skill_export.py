@@ -13,13 +13,16 @@ from factory.workflow.primitives import (
     GateNode,
     JoinNode,
     Study,
+    SubgraphForkNode,
     VerdictType,
     Workflow,
 )
 from factory.workflow.skill_export import (
     _agent_to_instruction,
+    _fn_to_instruction,
     _fork_to_instruction,
     _gate_to_checkpoint,
+    _study_to_instruction,
     export_all_skills,
     validate_skill,
     workflow_to_skill_md,
@@ -37,6 +40,7 @@ def _make_agent(
     prompt: str = "",
     reads: set[str] | None = None,
     writes: set[str] | None = None,
+    timeout: int | None = None,
 ) -> AgentNode:
     return AgentNode(
         id=id,
@@ -45,6 +49,7 @@ def _make_agent(
         prompt_template=prompt,
         reads=reads or set(),
         writes=writes or set(),
+        timeout=timeout,
     )
 
 
@@ -73,28 +78,33 @@ def _minimal_workflow(
 class TestAgentToInstruction:
     def test_blocking_agent_no_ampersand(self) -> None:
         node = _make_agent("builder", blocking=True)
-        result = _agent_to_instruction(node)
+        wf = _minimal_workflow(nodes={"builder": node}, start="builder")
+        result = _agent_to_instruction(node, wf)
         assert " &" not in result
 
     def test_nonblocking_agent_has_ampersand(self) -> None:
         node = _make_agent("archivist", AgentRole.ARCHIVIST, blocking=False)
-        result = _agent_to_instruction(node)
+        wf = _minimal_workflow(nodes={"archivist": node}, start="archivist")
+        result = _agent_to_instruction(node, wf)
         assert " &" in result
         assert "fire-and-forget" in result
 
     def test_parallel_flag_forces_ampersand(self) -> None:
         node = _make_agent("researcher_a", AgentRole.RESEARCHER, blocking=True)
-        result = _agent_to_instruction(node, is_parallel=True)
+        wf = _minimal_workflow(nodes={"researcher_a": node}, start="researcher_a")
+        result = _agent_to_instruction(node, wf, is_parallel=True)
         assert " &" in result
 
     def test_parallel_researcher_gets_review_tag(self) -> None:
         node = _make_agent("researcher_web", AgentRole.RESEARCHER)
-        result = _agent_to_instruction(node, is_parallel=True)
+        wf = _minimal_workflow(nodes={"researcher_web": node}, start="researcher_web")
+        result = _agent_to_instruction(node, wf, is_parallel=True)
         assert "--review-tag web" in result
 
     def test_archivist_gets_haiku_model(self) -> None:
         node = _make_agent("archivist", AgentRole.ARCHIVIST)
-        result = _agent_to_instruction(node)
+        wf = _minimal_workflow(nodes={"archivist": node}, start="archivist")
+        result = _agent_to_instruction(node, wf)
         assert "--model haiku" in result
 
     def test_reads_and_writes_in_prompt(self) -> None:
@@ -103,9 +113,88 @@ class TestAgentToInstruction:
             reads={"observations.md"},
             writes={"changes.diff"},
         )
-        result = _agent_to_instruction(node)
+        wf = _minimal_workflow(nodes={"builder": node}, start="builder")
+        result = _agent_to_instruction(node, wf)
         assert "observations.md" in result
         assert "changes.diff" in result
+
+    def test_emits_timeout_slot(self) -> None:
+        node = _make_agent("builder")
+        wf = _minimal_workflow(nodes={"builder": node}, start="builder")
+        result = _agent_to_instruction(node, wf)
+        assert "{{timeout_builder::" in result
+
+    def test_emits_task_prompt_slot(self) -> None:
+        node = _make_agent("builder", prompt="Build the thing.")
+        wf = _minimal_workflow(nodes={"builder": node}, start="builder")
+        result = _agent_to_instruction(node, wf)
+        assert "{{task_prompt_builder::" in result
+
+    def test_emits_annotation_comments(self) -> None:
+        node = _make_agent("builder")
+        wf = _minimal_workflow(nodes={"builder": node}, start="builder")
+        result = _agent_to_instruction(node, wf)
+        assert "<!-- node: AgentNode id=builder" in result
+        assert "<!-- reads:" in result
+        assert "<!-- writes:" in result
+        assert "<!-- edges:" in result
+
+
+# ── _fn_to_instruction ──────────────────────────────────────────
+
+
+class TestFnToInstruction:
+    def test_basic_command(self) -> None:
+        fn = FnNode(id="fn_eval", command="factory eval {project_path}")
+        wf = _minimal_workflow(nodes={"fn_eval": fn}, start="fn_eval")
+        result = _fn_to_instruction(fn, wf)
+        assert "$PROJECT_PATH" in result
+        assert "<!-- node: FnNode id=fn_eval" in result
+
+    def test_template_placeholder_gets_slot(self) -> None:
+        fn = FnNode(
+            id="fn_finalize", command="factory review --verdict $VERDICT --project {project_path}"
+        )
+        wf = _minimal_workflow(nodes={"fn_finalize": fn}, start="fn_finalize")
+        result = _fn_to_instruction(fn, wf)
+        assert "{{finalize_command_fn_finalize::" in result
+
+    def test_fn_node_notes_rendered(self) -> None:
+        fn = FnNode(
+            id="fn_begin",
+            command="factory begin {project_path}",
+            notes="Open a new experiment for the current hypothesis.",
+        )
+        wf = _minimal_workflow(nodes={"fn_begin": fn}, start="fn_begin")
+        result = _fn_to_instruction(fn, wf)
+        assert "Open a new experiment for the current hypothesis." in result
+        idx_notes = result.index("Open a new experiment")
+        idx_bash = result.index("```bash")
+        assert idx_notes < idx_bash, "Notes must appear before the bash command block"
+
+    def test_fn_node_empty_notes(self) -> None:
+        fn = FnNode(id="fn_eval", command="factory eval {project_path}")
+        wf = _minimal_workflow(nodes={"fn_eval": fn}, start="fn_eval")
+        result = _fn_to_instruction(fn, wf)
+        lines_before_bash = result.split("```bash")[0]
+        non_annotation_lines = [
+            line
+            for line in lines_before_bash.strip().split("\n")
+            if line.strip() and not line.strip().startswith("<!--")
+        ]
+        assert non_annotation_lines == [], "Empty notes should produce no prose before bash block"
+
+    def test_reads_writes_annotations(self) -> None:
+        fn = FnNode(
+            id="fn_score",
+            command="factory eval {project_path}",
+            reads={"eval_profile.json"},
+            writes={"eval_after.json"},
+        )
+        wf = _minimal_workflow(nodes={"fn_score": fn}, start="fn_score")
+        result = _fn_to_instruction(fn, wf)
+        assert "<!-- reads: eval_profile.json -->" in result
+        assert "<!-- writes: eval_after.json -->" in result
 
 
 # ── _fork_to_instruction ────────────────────────────────────────
@@ -156,6 +245,34 @@ class TestForkToInstruction:
         assert "factory agent" not in result
         assert "wait" in result
 
+    def test_fork_includes_timeout_guidance_when_needed(self) -> None:
+        """When parallel agents have timeout > 120s, emit timeout guidance for Bash tool."""
+        r1 = _make_agent("researcher_a", AgentRole.RESEARCHER, timeout=600)
+        r2 = _make_agent("researcher_b", AgentRole.RESEARCHER, timeout=600)
+        fork = ForkNode(id="fork_research", targets=["researcher_a", "researcher_b"])
+        wf = _minimal_workflow(
+            nodes={"fork_research": fork, "researcher_a": r1, "researcher_b": r2},
+            start="fork_research",
+        )
+        result = _fork_to_instruction(fork, wf)
+        assert "Important:" in result
+        assert "single" in result.lower()
+        assert "Bash tool" in result
+        assert "600 seconds" in result
+
+    def test_fork_omits_timeout_guidance_when_not_needed(self) -> None:
+        """When all parallel agents have timeout <= 120s, no timeout guidance needed."""
+        r1 = _make_agent("researcher_a", AgentRole.RESEARCHER, timeout=100)
+        r2 = _make_agent("researcher_b", AgentRole.RESEARCHER, timeout=120)
+        fork = ForkNode(id="fork_research", targets=["researcher_a", "researcher_b"])
+        wf = _minimal_workflow(
+            nodes={"fork_research": fork, "researcher_a": r1, "researcher_b": r2},
+            start="fork_research",
+        )
+        result = _fork_to_instruction(fork, wf)
+        assert "Important:" not in result
+        assert "Bash tool" not in result
+
 
 # ── _gate_to_checkpoint ─────────────────────────────────────────
 
@@ -163,9 +280,21 @@ class TestForkToInstruction:
 class TestGateToCheckpoint:
     def test_user_gate(self) -> None:
         gate = GateNode(id="gate_strategy", evaluator_type="user")
-        result = _gate_to_checkpoint(gate, [])
+        wf = _minimal_workflow(nodes={"gate_strategy": gate}, start="gate_strategy")
+        result = _gate_to_checkpoint(gate, [], wf)
         assert "User Approval" in result
-        assert "Approve" in result
+        assert "Do NOT self-approve" in result
+        assert "MUST wait for the user" in result
+
+    def test_user_gate_anti_self_approval(self) -> None:
+        gate = GateNode(id="gate_approval", evaluator_type="user")
+        wf = _minimal_workflow(nodes={"gate_approval": gate}, start="gate_approval")
+        result = _gate_to_checkpoint(gate, [], wf)
+        assert "Do NOT self-approve" in result
+        assert "MUST wait for the user" in result
+        assert "Do you approve this plan" in result
+        assert "Do NOT write a verdict file" in result
+        assert "CEO Review" not in result
 
     def test_fn_gate_with_command(self) -> None:
         gate = GateNode(
@@ -173,7 +302,8 @@ class TestGateToCheckpoint:
             evaluator_type="fn",
             evaluator_command="factory eval {project_path}",
         )
-        result = _gate_to_checkpoint(gate, [])
+        wf = _minimal_workflow(nodes={"gate_eval": gate}, start="gate_eval")
+        result = _gate_to_checkpoint(gate, [], wf)
         assert "Automated" in result
         assert "$PROJECT_PATH" in result
 
@@ -181,24 +311,62 @@ class TestGateToCheckpoint:
         gate = GateNode(
             id="gate_review",
             evaluator_type="agent",
-            reads={"reviews/qa-latest.md"},
+            reads={"reviews/health-check.md"},
             gate_prompt="Assess quality.",
         )
-        result = _gate_to_checkpoint(gate, [])
+        wf = _minimal_workflow(nodes={"gate_review": gate}, start="gate_review")
+        result = _gate_to_checkpoint(gate, [], wf)
         assert "CEO Review" in result
-        assert "qa-latest.md" in result
+        assert "health-check.md" in result
         assert "Assess quality" in result
 
     def test_reloop_edges_shown(self) -> None:
         gate = GateNode(id="gate_build")
+        builder = _make_agent("builder")
         reloop = Edge(
             source="gate_build",
             target="builder",
             condition=VerdictType.RELOOP,
         )
-        result = _gate_to_checkpoint(gate, [reloop])
+        wf = _minimal_workflow(
+            nodes={"gate_build": gate, "builder": builder},
+            edges=[reloop],
+            start="gate_build",
+        )
+        result = _gate_to_checkpoint(gate, [reloop], wf)
         assert "RELOOP" in result
         assert "builder" in result
+
+    def test_emits_gate_prompt_slot(self) -> None:
+        gate = GateNode(
+            id="gate_review",
+            evaluator_type="agent",
+            gate_prompt="Check quality.",
+        )
+        wf = _minimal_workflow(nodes={"gate_review": gate}, start="gate_review")
+        result = _gate_to_checkpoint(gate, [], wf)
+        assert "{{gate_prompt_gate_review::" in result
+
+    def test_fn_gate_includes_mandatory_wait(self) -> None:
+        gate = GateNode(
+            id="gate_precheck",
+            evaluator_type="fn",
+            evaluator_command="factory precheck {project_path}",
+        )
+        wf = _minimal_workflow(nodes={"gate_precheck": gate}, start="gate_precheck")
+        result = _gate_to_checkpoint(gate, [], wf)
+        assert "MANDATORY" in result
+        assert "Do NOT run agents in parallel" in result
+
+    def test_emits_annotation_comments(self) -> None:
+        gate = GateNode(
+            id="gate_review",
+            evaluator_type="agent",
+            gate_prompt="Check.",
+        )
+        wf = _minimal_workflow(nodes={"gate_review": gate}, start="gate_review")
+        result = _gate_to_checkpoint(gate, [], wf)
+        assert "<!-- gate: GateNode id=gate_review" in result
 
 
 # ── workflow_to_skill_md ─────────────────────────────────────────
@@ -256,8 +424,12 @@ class TestWorkflowToSkillMd:
         lines = result.split("\n")
         phase_lines = [line for line in lines if line.startswith("## Phase")]
         phase_titles = [line.lower() for line in phase_lines]
-        researcher_standalone = [t for t in phase_titles if "researcher" in t and "parallel" not in t]
-        assert len(researcher_standalone) == 0, "Fork targets should not appear as standalone phases"
+        researcher_standalone = [
+            t for t in phase_titles if "researcher" in t and "parallel" not in t
+        ]
+        assert len(researcher_standalone) == 0, (
+            "Fork targets should not appear as standalone phases"
+        )
 
     def test_study_node_generates_observe_phase(self) -> None:
         study = Study(
@@ -307,10 +479,10 @@ class TestExportAllSkills:
 class TestValidateSkill:
     def test_valid_skill_no_issues(self) -> None:
         content = (
-            '---\nname: workflow-build\n'
+            "---\nname: workflow-build\n"
             'description: "Build things."\n'
-            'disable-model-invocation: true\n'
-            '---\n\n# Build\nDo stuff.\n'
+            "disable-model-invocation: true\n"
+            "---\n\n# Build\nDo stuff.\n"
         )
         assert validate_skill(content) == []
 
@@ -338,10 +510,10 @@ class TestValidateSkill:
         assert any("kebab" in i.lower() for i in issues)
 
     def test_oversized_body(self) -> None:
-        body = "\n".join(f"line {i}" for i in range(600))
+        body = "\n".join(f"line {i}" for i in range(700))
         content = f'---\nname: workflow-test\ndescription: "x"\n---\n{body}'
         issues = validate_skill(content)
-        assert any("500" in i for i in issues)
+        assert any("600" in i for i in issues)
 
 
 # ── real workflow skill generation ──────────────────────────────
@@ -350,48 +522,14 @@ class TestValidateSkill:
 class TestRealWorkflowSkills:
     """Tests that real workflow definitions produce valid, exportable skills."""
 
-    def test_discover_workflow_generates_valid_skill(self) -> None:
-        from factory.workflow.definitions import discover_workflow
-
-        wf = discover_workflow()
-        content = workflow_to_skill_md(wf)
-        issues = validate_skill(content)
-        assert issues == [], f"Validation issues: {issues}"
-        assert "workflow-discover" in content
-        assert "factory discover" in content
-
-    def test_review_workflow_generates_valid_skill(self) -> None:
-        from factory.workflow.definitions import review_workflow
-
-        wf = review_workflow()
-        content = workflow_to_skill_md(wf)
-        issues = validate_skill(content)
-        assert issues == [], f"Validation issues: {issues}"
-        assert "workflow-review" in content
-        assert "eval" in content.lower()
-
-    def test_refine_workflow_generates_valid_skill(self) -> None:
-        from factory.workflow.definitions import refine_workflow
-
-        wf = refine_workflow()
-        content = workflow_to_skill_md(wf)
-        issues = validate_skill(content)
-        assert issues == [], f"Validation issues: {issues}"
-        assert "workflow-refine" in content
-        assert "refiner" in content.lower()
-
-    def test_all_nine_skills_exported(self, tmp_path: Path) -> None:
+    def test_all_registered_skills_exported(self, tmp_path: Path) -> None:
         from factory.workflow.definitions import register_all
 
         workflows = register_all()
         paths = export_all_skills(tmp_path, workflows=workflows)
-        assert len(paths) == 9, f"Expected 9 skills, got {len(paths)}"
+        assert len(paths) == len(workflows), f"Expected {len(workflows)} skills, got {len(paths)}"
         dirs = {p.parent.name for p in paths}
-        expected = {
-            "workflow-build", "workflow-design", "workflow-discover",
-            "workflow-review", "workflow-improve", "workflow-research",
-            "workflow-meta", "workflow-refine", "workflow-create",
-        }
+        expected = {f"workflow-{name}" for name in workflows}
         assert dirs == expected, f"Missing: {expected - dirs}"
         for p in paths:
             content = p.read_text()
@@ -403,22 +541,28 @@ class TestRealWorkflowSkills:
 
 
 def _workflows_with_builder() -> list[str]:
-    """Return names of workflows containing a Builder AgentNode."""
+    """Return names of workflows containing a Builder AgentNode.
+
+    Excludes workflows with SubgraphForkNode — QA runs inside the subgraph,
+    not in the top-level skill prose.
+    """
     from factory.workflow.definitions import register_all
 
     names = []
     for name, wf in register_all().items():
+        if wf.terminal:
+            continue
         has_builder = any(
-            isinstance(n, AgentNode) and n.role == AgentRole.BUILDER
-            for n in wf.nodes.values()
+            isinstance(n, AgentNode) and n.role == AgentRole.BUILDER for n in wf.nodes.values()
         )
-        if has_builder:
+        has_subgraph_fork = any(isinstance(n, SubgraphForkNode) for n in wf.nodes.values())
+        if has_builder and not has_subgraph_fork:
             names.append(name)
     return sorted(names)
 
 
 class TestSkillQaEnforcement:
-    """Every workflow with a Builder must include a QA phase in its exported SKILL.md."""
+    """Every workflow with a Builder must include QA verification in its exported SKILL.md."""
 
     @pytest.mark.parametrize("workflow_name", _workflows_with_builder())
     def test_builder_workflow_has_qa_in_skill(self, workflow_name: str) -> None:
@@ -426,6 +570,35 @@ class TestSkillQaEnforcement:
 
         wf = register_all()[workflow_name]
         content = workflow_to_skill_md(wf)
-        assert "factory agent qa" in content, (
-            f"workflow-{workflow_name} SKILL.md is missing 'factory agent qa' invocation"
+        qa_roles = {"health_checker", "code_reviewer", "adversarial_tester"}
+        has_qa = any(f"factory agent {role}" in content for role in qa_roles)
+        assert has_qa, (
+            f"workflow-{workflow_name} SKILL.md is missing any QA agent invocation "
+            f"(health_checker, code_reviewer, or adversarial_tester)"
         )
+
+
+# ── _study_to_instruction focus threading ──────────────────────
+
+
+class TestStudyToInstructionFocus:
+    def test_with_focus(self) -> None:
+        study = Study(
+            id="study",
+            command="factory study {project_path}",
+            focus="auth",
+        )
+        wf = _minimal_workflow(nodes={"study": study}, start="study")
+        result = _study_to_instruction(study, wf)
+        assert '--focus "auth"' in result
+
+    def test_without_focus_has_ceo_hint(self) -> None:
+        study = Study(
+            id="study",
+            command="factory study {project_path}",
+        )
+        wf = _minimal_workflow(nodes={"study": study}, start="study")
+        result = _study_to_instruction(study, wf)
+        assert '--focus "auth"' not in result
+        assert "focus directive" in result
+        assert '--focus "<your focus topic>"' in result

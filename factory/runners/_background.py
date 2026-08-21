@@ -76,6 +76,7 @@ async def run_in_background(
     cmd = [
         "claude", "--bg", "--name", session_name,
         "--append-system-prompt-file", prompt_path, "-p", task,
+        "--disallowedTools", "Agent",
     ]
     if dangerously_skip_permissions:
         cmd.append("--dangerously-skip-permissions")
@@ -86,6 +87,7 @@ async def run_in_background(
 
     env = dict(os.environ)
     env["FACTORY_BG"] = "1"
+    env["PROJECT_PATH"] = str(Path(cwd).resolve())
 
     try:
         result = subprocess.run(

@@ -30,8 +30,11 @@ from factory.workflow.primitives import (
     ForkNode,
     GateNode,
     JoinNode,
+    LLMNode,
     NodeType,
+    SelectionNode,
     Study,
+    SubgraphForkNode,
     Verdict,
     VerdictType,
     Workflow,
@@ -80,11 +83,13 @@ class WorkflowExecutor:
         agent_pool: dict[str, AgentConfig] | None = None,
         *,
         dry_run: bool = False,
+        auto_approve: bool = False,
     ) -> None:
         self.workflow = workflow
         self.project_path = project_path
         self.agent_pool = agent_pool or {}
         self.dry_run = dry_run
+        self.auto_approve = auto_approve
         self.run_id = uuid.uuid4().hex[:12]
         self.completed_files: set[str] = set()
         self.node_context: dict[str, str] = {}
@@ -129,6 +134,27 @@ class WorkflowExecutor:
         self.result.duration_ms = elapsed
         self.result.completed_files = set(self.completed_files)
 
+        # Timing summary: extract per-node durations from completed events
+        node_timings: list[dict[str, Any]] = []
+        for ev in self.result.events:
+            if ev.get("type") == "node.completed" and "duration_ms" in ev:
+                node_timings.append({
+                    "id": ev.get("node_id", ""),
+                    "type": ev.get("node_type", ""),
+                    "duration_ms": round(ev["duration_ms"], 1),
+                })
+        node_timings.sort(key=lambda n: n["duration_ms"], reverse=True)
+        node_total_ms = sum(n["duration_ms"] for n in node_timings)
+        log.info(
+            "workflow.timing_summary",
+            workflow=self.workflow.name,
+            run_id=self.run_id,
+            total_ms=round(elapsed, 1),
+            node_count=len(node_timings),
+            nodes=node_timings,
+            overhead_ms=round(elapsed - node_total_ms, 1),
+        )
+
         if self.result.halted:
             self._emit(
                 "workflow.halted",
@@ -167,8 +193,16 @@ class WorkflowExecutor:
         if self.result.halted:
             return
 
+        if isinstance(node, SubgraphForkNode):
+            await self._execute_subgraph_fork(node)
+            return
+
         if isinstance(node, ForkNode):
             await self._execute_fork(node)
+            return
+
+        if isinstance(node, SelectionNode):
+            await self._execute_selection(node)
             return
 
         if isinstance(node, JoinNode):
@@ -450,6 +484,300 @@ class WorkflowExecutor:
         if next_id:
             await self._execute_from(next_id)
 
+    async def _execute_subgraph_fork(self, node: SubgraphForkNode) -> None:
+        """Execute N copies of a subgraph in parallel, each in an isolated worktree.
+
+        Each branch gets an independent WorkflowExecutor with its own state,
+        running against a separate git worktree branching from the same commit.
+        """
+        import subprocess as sp
+
+        from factory.worktree import create_experiment_worktree
+
+        self.result.nodes_executed += 1
+
+        self._emit(
+            "node.started",
+            NodeStarted(
+                workflow_name=self.workflow.name,
+                run_id=self.run_id,
+                node_id=node.id,
+                node_type="SubgraphForkNode",
+            ),
+        )
+
+        start = time.monotonic()
+
+        # Resolve base commit for all branches
+        if self.dry_run:
+            base_commit = "0" * 40
+        else:
+            result = sp.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=self.project_path,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            base_commit = result.stdout.strip()
+
+        # Parse hypotheses from strategist output to determine branch count
+        strategy_file = self.project_path / ".factory" / "strategy" / "current.md"
+        hypotheses = _parse_hypotheses(strategy_file) if strategy_file.exists() else []
+        branch_count = min(len(hypotheses), node.parallelism) if hypotheses else node.parallelism
+
+        if branch_count < 1:
+            branch_count = 1
+
+        # Collect subgraph node IDs by walking edges from entry to exit
+        subgraph_ids = _collect_subgraph_nodes(
+            self.workflow, node.subgraph_entry, node.subgraph_exit,
+        )
+        sub_workflow = self.workflow.subgraph(
+            subgraph_ids, name=f"{self.workflow.name}__branch", start_node=node.subgraph_entry,
+        )
+
+        branch_results: list[dict[str, Any]] = []
+        worktrees: list[tuple[Path, str, int]] = []
+
+        async def run_branch(idx: int) -> dict[str, Any]:
+            from factory.store import ExperimentStore
+
+            hypothesis = hypotheses[idx] if idx < len(hypotheses) else f"Hypothesis {idx + 1}"
+
+            if self.dry_run:
+                wt_path = self.project_path / ".factory-worktrees" / f"exp-dry-{idx}"
+                branch_name = f"factory/exp-dry-{idx}"
+                exp_id = idx + 1
+            else:
+                store = ExperimentStore(self.project_path)
+                exp_id = await store.begin(hypothesis)
+                wt_path, branch_name = create_experiment_worktree(
+                    self.project_path, exp_id, base_commit,
+                )
+                worktrees.append((wt_path, branch_name, exp_id))
+
+            branch_executor = WorkflowExecutor(
+                sub_workflow.model_copy(deep=True),
+                wt_path if not self.dry_run else self.project_path,
+                agent_pool=self.agent_pool,
+                dry_run=self.dry_run,
+            )
+            branch_result = await branch_executor.execute()
+
+            return {
+                "exp_id": exp_id,
+                "hypothesis": hypothesis,
+                "worktree_path": str(wt_path),
+                "branch": branch_name,
+                "success": branch_result.success,
+                "halted": branch_result.halted,
+                "halt_reason": branch_result.halt_reason,
+                "nodes_executed": branch_result.nodes_executed,
+                "node_outputs": branch_result.node_outputs,
+            }
+
+        sem = asyncio.Semaphore(node.parallelism)
+
+        async def throttled_branch(idx: int) -> dict[str, Any]:
+            async with sem:
+                return await run_branch(idx)
+
+        tasks = [throttled_branch(i) for i in range(branch_count)]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+
+        for r in results:
+            if isinstance(r, BaseException):
+                log.warning("subgraph_branch_failed", error=str(r))
+                branch_results.append({
+                    "success": False, "halted": True, "halt_reason": str(r),
+                })
+            else:
+                branch_results.append(r)  # type: ignore[arg-type]
+
+        elapsed = (time.monotonic() - start) * 1000
+        self.result.node_outputs[node.id] = json.dumps(branch_results)
+        self.completed_files |= node.writes
+
+        self._emit(
+            "node.completed",
+            NodeCompleted(
+                workflow_name=self.workflow.name,
+                run_id=self.run_id,
+                node_id=node.id,
+                node_type="SubgraphForkNode",
+                files_written=sorted(node.writes),
+                duration_ms=elapsed,
+            ),
+        )
+
+        next_id = self._next_unconditional(node.id)
+        if next_id:
+            await self._execute_from(next_id)
+
+    async def _execute_selection(self, node: SelectionNode) -> None:
+        """Compare parallel experiment results and select the best."""
+        import subprocess as sp
+
+        from factory.worktree import remove_worktree
+
+        self.result.nodes_executed += 1
+
+        self._emit(
+            "node.started",
+            NodeStarted(
+                workflow_name=self.workflow.name,
+                run_id=self.run_id,
+                node_id=node.id,
+                node_type="SelectionNode",
+            ),
+        )
+
+        start = time.monotonic()
+
+        # Find the SubgraphForkNode's output (branch results)
+        fork_output = ""
+        for nid, output in self.result.node_outputs.items():
+            try:
+                parsed = json.loads(output)
+                if isinstance(parsed, list) and parsed and "exp_id" in parsed[0]:
+                    fork_output = output
+                    break
+            except (json.JSONDecodeError, TypeError, KeyError):
+                continue
+
+        if self.dry_run or not fork_output:
+            selection_result: dict[str, Any] = {"strategy": node.strategy, "winner": None, "reason": "dry-run"}
+            self.result.node_outputs[node.id] = json.dumps(selection_result)
+            self.completed_files |= node.writes
+            elapsed = (time.monotonic() - start) * 1000
+            self._emit(
+                "node.completed",
+                NodeCompleted(
+                    workflow_name=self.workflow.name,
+                    run_id=self.run_id,
+                    node_id=node.id,
+                    node_type="SelectionNode",
+                    files_written=sorted(node.writes),
+                    duration_ms=elapsed,
+                ),
+            )
+            next_id = self._next_unconditional(node.id)
+            if next_id:
+                await self._execute_from(next_id)
+            return
+
+        branches: list[dict[str, Any]] = json.loads(fork_output)
+        successful = [b for b in branches if b.get("success")]
+
+        if not successful:
+            self.result.halted = True
+            self.result.halt_reason = "all parallel experiment branches failed"
+            return
+
+        # best_score: read eval results from each worktree
+        best: dict[str, Any] | None = None
+        best_score = -1.0
+
+        for branch in successful:
+            wt_path = Path(branch["worktree_path"])
+            eval_file = wt_path / ".factory" / "last_eval.json"
+            score = 0.0
+            if eval_file.exists():
+                try:
+                    data = json.loads(eval_file.read_text())
+                    score = float(data.get("total", data.get("score", 0.0)))
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    pass
+
+            branch["score"] = score
+            if score > best_score:
+                best_score = score
+                best = branch
+
+        if not best:
+            best = successful[0]
+
+        # Merge winner branch into baseline
+        winner_branch = best["branch"]
+        try:
+            sp.run(
+                ["git", "merge", winner_branch, "--no-edit", "-m",
+                 f"Merge parallel experiment winner (exp {best['exp_id']})"],
+                cwd=self.project_path,
+                check=True,
+                capture_output=True,
+            )
+        except sp.CalledProcessError as exc:
+            log.error("selection_merge_failed", branch=winner_branch, error=str(exc))
+            self.result.halted = True
+            self.result.halt_reason = f"failed to merge winner branch {winner_branch}"
+            return
+
+        # Finalize losers as superseded, clean up all worktrees
+        from factory.store import ExperimentStore
+
+        store = ExperimentStore(self.project_path)
+        for branch in branches:
+            wt_path = Path(branch.get("worktree_path", ""))
+            branch_name = branch.get("branch", "")
+            exp_id = branch.get("exp_id")
+
+            if branch is not best and exp_id is not None:
+                from factory.models import ExperimentRecord
+                record = ExperimentRecord(
+                    id=exp_id,
+                    timestamp=__import__("datetime").datetime.now(tz=__import__("datetime").timezone.utc),
+                    hypothesis=branch.get("hypothesis", ""),
+                    change_summary="superseded by experiment " + str(best["exp_id"]),
+                    issue_number=None,
+                    pr_number=None,
+                    score_before=None,
+                    score_after=branch.get("score"),
+                    delta=None,
+                    verdict="superseded",
+                    cost_usd=None,
+                    notes="",
+                )
+                try:
+                    await store.finalize(exp_id, record)
+                except Exception as exc:
+                    log.warning("finalize_superseded_failed", exp_id=exp_id, error=str(exc))
+
+            if wt_path.exists() and branch_name:
+                try:
+                    remove_worktree(self.project_path, wt_path, branch_name)
+                except Exception as exc:
+                    log.warning("worktree_cleanup_failed", path=str(wt_path), error=str(exc))
+
+        selection_result = {
+            "strategy": node.strategy,
+            "winner_exp_id": best["exp_id"],
+            "winner_score": best.get("score", 0.0),
+            "winner_hypothesis": best.get("hypothesis", ""),
+            "total_branches": len(branches),
+            "successful_branches": len(successful),
+        }
+        self.result.node_outputs[node.id] = json.dumps(selection_result)
+        self.completed_files |= node.writes
+
+        elapsed = (time.monotonic() - start) * 1000
+        self._emit(
+            "node.completed",
+            NodeCompleted(
+                workflow_name=self.workflow.name,
+                run_id=self.run_id,
+                node_id=node.id,
+                node_type="SelectionNode",
+                files_written=sorted(node.writes),
+                duration_ms=elapsed,
+            ),
+        )
+
+        next_id = self._next_unconditional(node.id)
+        if next_id:
+            await self._execute_from(next_id)
+
     async def _run_node(self, node: NodeType) -> str:
         """Execute a single node and return its output."""
         if self.dry_run:
@@ -463,6 +791,9 @@ class WorkflowExecutor:
 
         if isinstance(node, AgentNode):
             return await self._run_agent(node)
+
+        if isinstance(node, LLMNode):
+            return await self._run_llm(node)
 
         return f"[unknown node type] {type(node).__name__}"
 
@@ -484,7 +815,9 @@ class WorkflowExecutor:
         """Invoke an agent via factory/agents/runner.py."""
         from factory.agents.runner import invoke_agent
 
-        task = node.prompt_template
+        task = node.prompt_template.replace(
+            "{project_path}", str(self.project_path),
+        )
         context = self.node_context.get(node.id, "")
         if context:
             task = f"{task}\n\n{context}"
@@ -495,11 +828,18 @@ class WorkflowExecutor:
             if pool_entry:
                 model = pool_entry.model
 
+        timeout = node.timeout
+        if timeout is None:
+            pool_entry = self.agent_pool.get(node.role.value)
+            if pool_entry:
+                timeout = pool_entry.timeout
+
         stdout, code = await invoke_agent(
             node.role.value,  # type: ignore[arg-type]
             task,
             self.project_path,
             model=model or None,
+            timeout=float(timeout) if timeout is not None else 600.0,
         )
 
         if code != 0:
@@ -507,12 +847,44 @@ class WorkflowExecutor:
 
         return stdout
 
+    async def _run_llm(self, node: LLMNode) -> str:
+        """Run an LLMNode via direct API tool-use loop."""
+        from factory.workflow.llm_loop import run_llm_loop
+
+        context_parts: list[str] = []
+        for read_path in sorted(node.reads):
+            full_path = self.project_path / read_path
+            if full_path.exists():
+                context_parts.append(full_path.read_text())
+        gate_context = self.node_context.get(node.id, "")
+        if gate_context:
+            context_parts.append(gate_context)
+
+        output = await asyncio.wait_for(
+            run_llm_loop(
+                node, self.project_path,
+                instance_context="\n\n".join(context_parts),
+            ),
+            timeout=float(node.timeout),
+        )
+
+        output_path = self.project_path / ".factory" / "reviews" / "builder-latest.md"
+        if node.writes:
+            first_write = next(iter(node.writes))
+            output_path = self.project_path / first_write
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(output)
+
+        return output
+
     async def _evaluate_gate(self, node: GateNode) -> Verdict:
         """Evaluate a gate and return a verdict."""
         if self.dry_run:
             return Verdict.proceed()
 
         if node.evaluator_type == "user":
+            if self.auto_approve:
+                log.info("gate.auto_approved", gate_id=node.id, workflow=self.workflow.name)
             return Verdict.proceed()
 
         if node.evaluator_type == "fn":
@@ -525,7 +897,7 @@ class WorkflowExecutor:
                     return self._parse_fn_verdict(output, node.id)
                 except RuntimeError:
                     return Verdict.halt(reason=f"gate command failed: {cmd}")
-            return Verdict.proceed()
+            return Verdict.halt(reason=f"gate '{node.id}' has no evaluator_command configured")
 
         prompt = self._build_gate_prompt(node)
         from factory.agents.runner import invoke_agent
@@ -607,7 +979,52 @@ class WorkflowExecutor:
             feedback = feedback_match.group(1) if feedback_match else "needs improvement"
             return Verdict.reloop(target=target, feedback=feedback)
 
-        return Verdict.proceed()
+        if text.startswith("PROCEED") or re.match(r"^PROCEED\b", text):
+            return Verdict.proceed()
+
+        first_line = ""
+        for line in lines:
+            if line.strip():
+                first_line = line.strip()
+                break
+
+        if first_line and first_line != last_line:
+            ft = first_line.upper()
+
+            if ft.startswith("HALT") or re.match(r"^HALT\b", ft):
+                reason_match = re.search(r'REASON="([^"]+)"', first_line, re.IGNORECASE)
+                reason = reason_match.group(1) if reason_match else "gate halted"
+                return Verdict.halt(reason=reason)
+
+            if ft.startswith("RELOOP") or re.match(r"^RELOOP\b", ft):
+                target_match = re.search(r'TARGET="([^"]+)"', first_line, re.IGNORECASE)
+                feedback_match = re.search(r'FEEDBACK="([^"]+)"', first_line, re.IGNORECASE)
+                target = target_match.group(1) if target_match else None
+
+                if target and target not in self.workflow.nodes:
+                    matches = [nid for nid in self.workflow.nodes if target in nid]
+                    if len(matches) == 1:
+                        target = matches[0]
+                    else:
+                        target = self._next_conditional(gate_id, VerdictType.RELOOP)
+
+                if not target:
+                    target = self._next_conditional(gate_id, VerdictType.RELOOP)
+                if not target:
+                    return Verdict.halt(reason=f"RELOOP verdict from gate '{gate_id}' missing target and no RELOOP edge defined")
+                feedback = feedback_match.group(1) if feedback_match else "needs improvement"
+                return Verdict.reloop(target=target, feedback=feedback)
+
+            if ft.startswith("PROCEED") or re.match(r"^PROCEED\b", ft):
+                return Verdict.proceed()
+
+        return Verdict.halt(
+            reason=(
+                f"gate '{gate_id}' returned unparseable verdict "
+                f"(expected PROCEED | RELOOP target=... | HALT reason=...): "
+                f"{output.strip()[:200]}"
+            )
+        )
 
     def _parse_fn_verdict(self, output: str, gate_id: str) -> Verdict:
         """Parse function output into a Verdict."""
@@ -624,15 +1041,26 @@ class WorkflowExecutor:
         except (json.JSONDecodeError, TypeError):
             pass
 
-        text_lower = text.lower()
-        if "fail" in text_lower or "revert" in text_lower:
+        first_line = text.split("\n")[0].strip().lower()
+        if first_line.startswith("pass") or first_line.startswith("proceed"):
+            return Verdict.proceed()
+        if first_line.startswith("fail") or first_line.startswith("revert"):
             return Verdict.halt(reason=f"precheck failed: {text[:200]}")
-        if "reloop" in text_lower:
+        if first_line.startswith("reloop"):
             target = self._next_conditional(gate_id, VerdictType.RELOOP)
+            raw_line = text.split("\n")[0].strip()
+            after_prefix = raw_line.split(":", 1)[1].strip() if ":" in raw_line else ""
+            feedback = after_prefix if after_prefix else "fn gate requested reloop"
             if target:
-                return Verdict.reloop(target=target, feedback="fn gate requested reloop")
+                return Verdict.reloop(target=target, feedback=feedback)
             return Verdict.halt(reason="fn gate returned RELOOP but no RELOOP edge defined")
-        return Verdict.proceed()
+        return Verdict.halt(
+            reason=(
+                f"gate '{gate_id}' returned unparseable verdict "
+                f"(expected pass | fail | revert | reloop | {{\"passed\": bool}}): "
+                f"{text[:200]}"
+            )
+        )
 
     async def _run_shell(self, cmd: str) -> str:
         """Run a shell command and return stdout."""
@@ -700,3 +1128,61 @@ class WorkflowExecutor:
             emit_workflow_event(self.project_path, event_type, event)
         except Exception:
             log.debug("event_emission_failed", event_type=event_type)
+
+
+def _parse_hypotheses(strategy_file: Path) -> list[str]:
+    """Extract individual hypotheses from the strategist's current.md output."""
+    text = strategy_file.read_text()
+    hypotheses: list[str] = []
+    current: list[str] = []
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("## Hypothesis") or stripped.startswith("### Hypothesis"):
+            if current:
+                hypotheses.append("\n".join(current).strip())
+                current = []
+            current.append(stripped)
+        elif stripped.startswith("## ") and current:
+            hypotheses.append("\n".join(current).strip())
+            current = []
+        elif current:
+            current.append(line)
+
+    if current:
+        hypotheses.append("\n".join(current).strip())
+
+    if not hypotheses:
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("- **") or stripped.startswith("1. **"):
+                hypotheses.append(stripped.lstrip("- 0123456789.").strip())
+
+    return hypotheses
+
+
+def _collect_subgraph_nodes(
+    workflow: Workflow,
+    entry: str,
+    exit_node: str,
+) -> set[str]:
+    """Collect all node IDs on paths from entry to exit_node (inclusive)."""
+    edges_by_source: dict[str, list[str]] = {}
+    for edge in workflow.edges:
+        edges_by_source.setdefault(edge.source, []).append(edge.target)
+
+    # BFS from entry, stop at exit_node
+    visited: set[str] = set()
+    queue = [entry]
+    while queue:
+        nid = queue.pop(0)
+        if nid in visited:
+            continue
+        visited.add(nid)
+        if nid == exit_node:
+            continue
+        for target in edges_by_source.get(nid, []):
+            if target not in visited:
+                queue.append(target)
+
+    return visited
